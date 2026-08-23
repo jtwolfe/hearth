@@ -1,0 +1,20 @@
+{
+  "schemaVersion": 1,
+  "id": "wolfe.hearth",
+  "name": "Hearth",
+  "version": "0.1.0",
+  "author": "Jim Wolfe",
+  "license": "MIT",
+  "description": "Household mesh: pair kids' laptops over Iroh, track screen time, and push Omarchy updates from the bar.",
+  "kinds": ["bar-widget"],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Hearth",
+    "description": "Household presence, screen time, and updates",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
