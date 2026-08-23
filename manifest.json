@@ -6,15 +6,31 @@
   "author": "Jim Wolfe",
   "license": "MIT",
   "description": "Household mesh: pair kids' laptops over Iroh, track screen time, and push Omarchy updates from the bar.",
-  "kinds": ["bar-widget"],
+  "kinds": [
+    "bar-widget"
+  ],
   "entryPoints": {
     "barWidget": "Panel.qml"
   },
   "barWidget": {
     "displayName": "Hearth",
-    "description": "Household presence, screen time, and updates",
+    "description": "Household presence, screen time, and Omarchy updates",
     "category": "System",
     "allowMultiple": false,
-    "defaultSection": "right"
+    "defaultSection": "right",
+    "defaults": {
+      "refreshIntervalSec": 2
+    },
+    "schema": [
+      {
+        "key": "refreshIntervalSec",
+        "type": "integer",
+        "label": "Refresh interval (seconds)",
+        "min": 1,
+        "max": 60,
+        "step": 1,
+        "defaultValue": 2
+      }
+    ]
   }
 }
