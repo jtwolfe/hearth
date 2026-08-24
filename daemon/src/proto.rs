@@ -312,6 +312,10 @@ pub struct Outbox {
     pub override_used: Option<String>,
     #[serde(default)]
     pub update_push: bool,
+    #[serde(default)]
+    pub denied_ask_id: Option<String>,
+    #[serde(default)]
+    pub closed_asks: Vec<String>,
 }
 
 impl Outbox {
@@ -325,6 +329,11 @@ impl Outbox {
                 ask_id: g.ask_id.clone(),
                 extra_minutes: g.extra_minutes,
                 date_key: g.date_key.clone(),
+            });
+        }
+        if let Some(ask_id) = &self.denied_ask_id {
+            out.push(Wire::Deny {
+                ask_id: ask_id.clone(),
             });
         }
         for m in &self.messages {
@@ -360,6 +369,22 @@ impl Outbox {
 
     pub fn on_grant_ack(&mut self, ask_id: &str) {
         self.grants.retain(|g| g.ask_id.as_deref() != Some(ask_id));
+        self.close_ask(ask_id);
+    }
+
+    pub fn close_ask(&mut self, ask_id: &str) {
+        if !self.closed_asks.iter().any(|id| id == ask_id) {
+            self.closed_asks.push(ask_id.to_string());
+        }
+    }
+
+    pub fn ask_is_closed(&self, ask_id: &str) -> bool {
+        self.denied_ask_id.as_deref() == Some(ask_id)
+            || self.closed_asks.iter().any(|id| id == ask_id)
+            || self
+                .grants
+                .iter()
+                .any(|g| g.ask_id.as_deref() == Some(ask_id))
     }
 
     pub fn on_message_ack(&mut self, id: &str) {
@@ -457,23 +482,34 @@ pub fn new_ask_id() -> String {
     )
 }
 
-pub fn parse_ask_time(ask: &TimeAsk) -> Option<DateTime<Utc>> {
-    let rest = ask.id.strip_prefix("ask-")?;
+pub fn parse_ask_id_time(id: &str) -> Option<DateTime<Utc>> {
+    let rest = id.strip_prefix("ask-")?;
     let num = rest.split('-').next()?;
     let n: i64 = num.parse().ok()?;
+    // Millis (~1e12) or unix seconds (~1e9). Tiny suffixes like "ask-1" are not times.
     let secs = if n.abs() > 1_000_000_000_000 {
         n / 1000
-    } else {
+    } else if n.abs() >= 1_000_000_000 {
         n
+    } else {
+        return None;
     };
     Utc.timestamp_opt(secs, 0).single()
 }
 
-pub fn ask_expired(ask: &TimeAsk, now: DateTime<Utc>) -> bool {
-    let Some(at) = parse_ask_time(ask) else {
+pub fn parse_ask_time(ask: &TimeAsk) -> Option<DateTime<Utc>> {
+    parse_ask_id_time(&ask.id)
+}
+
+pub fn ask_id_expired(id: &str, now: DateTime<Utc>) -> bool {
+    let Some(at) = parse_ask_id_time(id) else {
         return false;
     };
     now.signed_duration_since(at) >= chrono::Duration::minutes(ASK_TTL_MINUTES)
+}
+
+pub fn ask_expired(ask: &TimeAsk, now: DateTime<Utc>) -> bool {
+    ask_id_expired(&ask.id, now)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -820,8 +856,16 @@ pub fn merge_child_telemetry(
         peer.date_key = telem.date_key.clone();
         peer.extra_minutes = 0;
         let from = peer.id.clone();
+        let dropped: Vec<String> = asks
+            .iter()
+            .filter(|a| a.from == from)
+            .map(|a| a.id.clone())
+            .collect();
         asks.retain(|a| a.from != from);
         if let Some(ob) = outbox.as_mut() {
+            for id in &dropped {
+                ob.close_ask(id);
+            }
             ob.grants.clear();
             if let Some(auth) = &mut ob.authority {
                 auth.extra_minutes = 0;
@@ -875,6 +919,9 @@ pub fn merge_child_telemetry(
         !drop
     });
     if let Some(ob) = outbox {
+        for id in &dismissed {
+            ob.close_ask(id);
+        }
         ob.grants.retain(|g| {
             if let Some(id) = &g.ask_id {
                 !dismissed.iter().any(|d| d == id)
