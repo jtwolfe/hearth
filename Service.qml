@@ -67,6 +67,12 @@ QtObject {
     root.status = Model.parseStatus("")
   }
 
+  // Fail-open this poll only if it is still current, or hearthd died mid-action.
+  // A status process that started before lock()/unlock() must not wipe action stdout.
+  function shouldFailOpen() {
+    return root.busy || inflightPollEpoch === statusEpoch
+  }
+
   function run(args) {
     root.statusEpoch += 1
     actionProcess.command = ["hearth", "--json"].concat(args)
@@ -99,13 +105,15 @@ QtObject {
     stdout: StdioCollector {
       onStreamFinished: {
         if (!text || !String(text).trim()) {
-          root.failOpen()
+          if (root.shouldFailOpen()) root.failOpen()
           return
         }
         const parsed = Model.parseStatus(text)
         if (!parsed || parsed.ok === false || !parsed.self) {
-          root.failOpen()
-          if (parsed && parsed.error) root.lastError = parsed.error
+          if (root.shouldFailOpen()) {
+            root.failOpen()
+            if (parsed && parsed.error) root.lastError = parsed.error
+          }
           return
         }
         if (root.busy) return
@@ -125,7 +133,7 @@ QtObject {
     onExited: function(code) {
       if (code !== 0) {
         if (!root.installed) root.lastError = "hearthd is not running"
-        root.failOpen()
+        if (root.shouldFailOpen()) root.failOpen()
       }
     }
   }
