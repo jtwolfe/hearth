@@ -8,7 +8,8 @@ use hearth::notify;
 use hearth::pairing;
 use hearth::policy;
 use hearth::proto::{
-    apply_inbound_policy, Authority, PathKind, Role, Rpc, RpcReply, Status, Wire, SCHEMA_V2,
+    apply_inbound_policy, apply_override, Authority, PathKind, Role, Rpc, RpcReply, Status, Wire,
+    SCHEMA_V2,
 };
 use hearth::store::{self, Household, UpdatePushPlan};
 use hearth::updates;
@@ -315,6 +316,7 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
 async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     let mut outgoing: Option<(EndpointId, Wire)> = None;
     let mut hint_overlay = false;
+    let mut send_best_effort = false;
 
     let mut g = app.lock().await;
     let expired = expire_pairing(&mut g);
@@ -476,6 +478,57 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                 Err(e) => Err(e),
             }
         }
+        Rpc::OverrideGenerate {
+            id,
+            minutes,
+            ttl_secs,
+        } => {
+            let minutes = minutes.unwrap_or(hearth::overrides::DEFAULT_MINUTES);
+            let ttl_secs = ttl_secs.unwrap_or(hearth::overrides::DEFAULT_TTL_SECS);
+            match g.household.generate_override(&id, minutes, ttl_secs) {
+                Ok(msg) => {
+                    let prefix = match &msg {
+                        Wire::Override { hash, .. } => hash.chars().take(8).collect::<String>(),
+                        _ => String::new(),
+                    };
+                    info!(peer = %id, minutes, hash_prefix = %prefix, "override generate");
+                    send_best_effort = true;
+                    if let Some(to) = parse_eid(&id) {
+                        if to != g.mesh.id() {
+                            outgoing = Some((to, msg));
+                        }
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Rpc::OverrideRedeem { code } => match g.household.redeem_override(&code) {
+            Ok(msg) => {
+                policy::evaluate(&mut g.household);
+                hint_overlay = true;
+                send_best_effort = true;
+                info!(
+                    minutes = g
+                        .household
+                        .self_device
+                        .r#override
+                        .as_ref()
+                        .map(|o| o.minutes)
+                        .unwrap_or(0),
+                    "override redeem"
+                );
+                if let Some((id, msg)) = msg {
+                    if let Some(to) = parse_eid(&id) {
+                        if to != g.mesh.id() {
+                            outgoing = Some((to, msg));
+                        }
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
     };
 
     persist(&g.household);
@@ -492,6 +545,11 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         None => None,
         Some((to, msg)) => mesh.send_sync(to, msg).await.err(),
     };
+    if send_best_effort {
+        if let Some(e) = &send_err {
+            warn!("override send: {e:#}");
+        }
+    }
 
     let g = app.lock().await;
     let status = snapshot(&g);
@@ -504,6 +562,11 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         (Err(e), _) => RpcReply {
             ok: false,
             error: Some(e.to_string()),
+            status: Some(status),
+        },
+        (Ok(()), Some(_)) if send_best_effort => RpcReply {
+            ok: true,
+            error: None,
             status: Some(status),
         },
         (Ok(()), Some(e)) => RpcReply {
@@ -624,6 +687,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         r#override,
                     } => {
                         if !local_is_parent {
+                            let override_used = r#override.as_ref().is_some_and(|o| o.used);
                             let increased = g.household.apply_inbound_authority(&Authority {
                                 revision,
                                 schedule,
@@ -632,6 +696,11 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                                 date_key,
                                 r#override,
                             });
+                            if override_used {
+                                if let Some(ob) = g.household.outbox.get_mut(&id) {
+                                    ob.override_used = None;
+                                }
+                            }
                             policy::evaluate(&mut g.household);
                             hint_overlay = true;
                             if increased {
@@ -764,14 +833,17 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         minutes,
                     } => {
                         if !local_is_parent {
-                            g.household.self_device.r#override =
-                                Some(hearth::proto::OverrideSpec {
+                            apply_override(
+                                &mut g.household.self_device,
+                                hearth::proto::OverrideSpec {
                                     hash,
                                     nonce,
                                     expires_at,
                                     minutes,
                                     used: false,
-                                });
+                                    ..Default::default()
+                                },
+                            );
                         }
                         false
                     }
@@ -779,11 +851,9 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         if let Some(peer) = g.household.peers.get_mut(&id) {
                             if let Some(spec) = peer.r#override.as_mut() {
                                 spec.used = true;
+                                spec.used_at = Some(at);
                             }
-                            let _ = at;
-                        }
-                        if let Some(ob) = g.household.outbox.get_mut(&id) {
-                            ob.override_used = None;
+                            info!(peer = %id, "override used");
                         }
                         false
                     }

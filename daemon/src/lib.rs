@@ -5,6 +5,7 @@ pub mod lock;
 pub mod mesh;
 pub mod migrate;
 pub mod notify;
+pub mod overrides;
 pub mod pairing;
 pub mod policy;
 pub mod proto;

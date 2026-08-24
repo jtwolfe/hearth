@@ -474,6 +474,68 @@ impl Household {
             peer.update_error = Some(msg.to_string());
         }
     }
+
+    /// Parent: mint a one-time code for a child. Replaces the previous code.
+    /// Persists hash on the child via `Wire::Override` + `outbox.authority`.
+    pub fn generate_override(
+        &mut self,
+        id: &str,
+        minutes: u32,
+        ttl_secs: u64,
+    ) -> anyhow::Result<Wire> {
+        if !matches!(self.role, Role::Parent) {
+            anyhow::bail!("only the parent can generate override codes");
+        }
+        let child_eid = {
+            let d = self
+                .peer_mut(id)
+                .ok_or_else(|| anyhow::anyhow!("unknown device"))?;
+            if !matches!(d.role, Role::Child) {
+                anyhow::bail!("override codes are for a child system");
+            }
+            if d.endpoint_id.is_empty() {
+                d.id.clone()
+            } else {
+                d.endpoint_id.clone()
+            }
+        };
+        let minted = crate::overrides::generate(&child_eid, minutes, ttl_secs, chrono::Utc::now());
+        let wire = Wire::Override {
+            hash: minted.spec.hash.clone(),
+            nonce: minted.spec.nonce.clone(),
+            expires_at: minted.spec.expires_at.clone(),
+            minutes: minted.spec.minutes,
+        };
+        let d = self
+            .peer_mut(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown device"))?;
+        d.r#override = Some(minted.spec);
+        let auth = Authority::from_device(d);
+        self.outbox
+            .entry(id.to_string())
+            .or_default()
+            .replace_authority(auth);
+        Ok(wire)
+    }
+
+    /// Child: redeem locally. Queues `OverrideUsed` for the parent. Offline-ok.
+    pub fn redeem_override(&mut self, code: &str) -> anyhow::Result<Option<(String, Wire)>> {
+        crate::overrides::redeem(&mut self.self_device, code, chrono::Utc::now())?;
+        let at = chrono::Utc::now().to_rfc3339();
+        let parent_id = self
+            .peers
+            .values()
+            .find(|d| matches!(d.role, Role::Parent))
+            .map(|d| d.id.clone());
+        let Some(parent_id) = parent_id else {
+            return Ok(None);
+        };
+        self.outbox
+            .entry(parent_id.clone())
+            .or_default()
+            .override_used = Some(at.clone());
+        Ok(Some((parent_id, Wire::OverrideUsed { at })))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1173,5 +1235,72 @@ mod tests {
         }
         assert!(h.expire_pairing());
         assert!(h.pairing.is_none());
+    }
+
+    #[test]
+    fn generate_override_writes_authority_without_plaintext() {
+        let mut h = Household::new(Role::Parent, "p".into());
+        h.self_device.id = "parent".into();
+        h.self_device.role = Role::Parent;
+        let mut kid = h.self_device.clone();
+        kid.id = "aabbccddeeff0011".into();
+        kid.endpoint_id = "aabbccddeeff0011".into();
+        kid.role = Role::Child;
+        kid.r#override = None;
+        h.peers.insert(kid.id.clone(), kid);
+        let wire = h.generate_override("aabbccddeeff0011", 30, 86400).unwrap();
+        match wire {
+            Wire::Override {
+                hash,
+                nonce,
+                minutes,
+                ..
+            } => {
+                assert_eq!(hash.len(), 64);
+                assert_eq!(nonce.len(), 32);
+                assert_eq!(minutes, 30);
+            }
+            other => panic!("expected Override, got {other:?}"),
+        }
+        let peer = h.peers.get("aabbccddeeff0011").unwrap();
+        let spec = peer.r#override.as_ref().unwrap();
+        assert!(!spec.code.is_empty());
+        assert!(!spec.acked);
+        let auth = h
+            .outbox
+            .get("aabbccddeeff0011")
+            .unwrap()
+            .authority
+            .as_ref()
+            .unwrap();
+        let wire_spec = auth.r#override.as_ref().unwrap();
+        assert!(wire_spec.code.is_empty(), "plaintext must not leave parent");
+        assert_eq!(wire_spec.hash, spec.hash);
+    }
+
+    #[test]
+    fn redeem_override_does_not_clear_parent_lock() {
+        let mut h = Household::new(Role::Child, "c".into());
+        h.self_device.id = "aabbccddeeff0011".into();
+        h.self_device.endpoint_id = "aabbccddeeff0011".into();
+        h.self_device.role = Role::Child;
+        h.self_device.parent_lock = true;
+        h.self_device.locked = true;
+        let minted =
+            crate::overrides::generate(&h.self_device.endpoint_id, 30, 86400, chrono::Utc::now());
+        h.self_device.r#override = Some(minted.spec.for_child());
+        let mut parent = h.self_device.clone();
+        parent.id = "parent".into();
+        parent.role = Role::Parent;
+        h.peers.insert("parent".into(), parent);
+        let wire = h.redeem_override(&minted.code).unwrap();
+        assert!(h.self_device.parent_lock);
+        assert!(h.self_device.r#override.as_ref().unwrap().used);
+        assert!(h.self_device.override_until.is_some());
+        match wire {
+            Some((id, Wire::OverrideUsed { .. })) => assert_eq!(id, "parent"),
+            other => panic!("expected OverrideUsed, got {other:?}"),
+        }
+        assert!(h.outbox.get("parent").unwrap().override_used.is_some());
     }
 }

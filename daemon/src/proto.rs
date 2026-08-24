@@ -234,6 +234,37 @@ pub struct OverrideSpec {
     pub minutes: u32,
     #[serde(default)]
     pub used: bool,
+    /// Parent-only plaintext. Empty on the child and on the wire.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_at: Option<String>,
+    /// Parent: child telemetry `override_hash_prefix` matches this hash.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub acked: bool,
+}
+
+impl OverrideSpec {
+    /// Hash/nonce/expiry/minutes/used only — never plaintext.
+    pub fn for_child(&self) -> Self {
+        Self {
+            hash: self.hash.clone(),
+            nonce: self.nonce.clone(),
+            expires_at: self.expires_at.clone(),
+            minutes: self.minutes,
+            used: self.used,
+            ..Default::default()
+        }
+    }
+
+    pub fn hash_prefix(&self) -> Option<String> {
+        let prefix: String = self.hash.chars().take(8).collect();
+        if prefix.is_empty() {
+            None
+        } else {
+            Some(prefix)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -673,6 +704,16 @@ pub enum Rpc {
         #[serde(default)]
         day: Option<String>,
     },
+    OverrideGenerate {
+        id: String,
+        #[serde(default)]
+        minutes: Option<u32>,
+        #[serde(default)]
+        ttl_secs: Option<u64>,
+    },
+    OverrideRedeem {
+        code: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -692,7 +733,7 @@ impl From<Authority> for Wire {
             parent_lock: a.parent_lock,
             extra_minutes: a.extra_minutes,
             date_key: a.date_key,
-            r#override: a.r#override,
+            r#override: a.r#override.map(|o| o.for_child()),
         }
     }
 }
@@ -705,7 +746,7 @@ impl Authority {
             parent_lock: device.parent_lock,
             extra_minutes: device.extra_minutes,
             date_key: device.date_key.clone(),
-            r#override: device.r#override.clone(),
+            r#override: device.r#override.as_ref().map(|o| o.for_child()),
         }
     }
 }
@@ -730,14 +771,7 @@ impl Device {
             locked: self.locked,
             lock_reason: self.lock_reason.clone(),
             override_until: self.override_until.clone(),
-            override_hash_prefix: self.r#override.as_ref().and_then(|o| {
-                let prefix: String = o.hash.chars().take(8).collect();
-                if prefix.is_empty() {
-                    None
-                } else {
-                    Some(prefix)
-                }
-            }),
+            override_hash_prefix: self.r#override.as_ref().and_then(|o| o.hash_prefix()),
             date_key: self.date_key.clone(),
             path: self.path,
         }
@@ -814,8 +848,24 @@ pub fn apply_authority(device: &mut Device, auth: &Authority) {
         denormalize_plan(device);
     }
     device.parent_lock = auth.parent_lock;
-    device.r#override = auth.r#override.clone();
+    if let Some(incoming) = &auth.r#override {
+        apply_override(device, incoming.clone());
+    }
     let _ = apply_extra_for_date(device, &auth.date_key, auth.extra_minutes);
+}
+
+/// Apply a parent override snapshot. Same hash keeps local `used` so a
+/// resync Authority cannot un-spend a redeemed code.
+pub fn apply_override(device: &mut Device, incoming: OverrideSpec) {
+    let keep_used = device
+        .r#override
+        .as_ref()
+        .is_some_and(|o| o.used && o.hash == incoming.hash);
+    let mut spec = incoming.for_child();
+    if keep_used {
+        spec.used = true;
+    }
+    device.r#override = Some(spec);
 }
 
 pub fn apply_inbound_policy(device: &mut Device, revision: u64, schedule: Schedule) {
@@ -889,6 +939,11 @@ pub fn merge_child_telemetry(
     peer.locked = telem.locked;
     peer.lock_reason = telem.lock_reason.clone();
     peer.override_until = telem.override_until.clone();
+    if let Some(spec) = peer.r#override.as_mut() {
+        if let Some(prefix) = telem.override_hash_prefix.as_deref() {
+            spec.acked = spec.hash_prefix().as_deref() == Some(prefix);
+        }
+    }
     if !telem.hostname.is_empty() {
         peer.hostname = telem.hostname.clone();
     }
@@ -1285,5 +1340,72 @@ mod tests {
             decode_frame(line).unwrap(),
             Some(Wire::Heartbeat { .. })
         ));
+    }
+
+    #[test]
+    fn from_device_strips_override_plaintext() {
+        let mut d = child_device();
+        d.r#override = Some(OverrideSpec {
+            hash: "abcd1234ffff".into(),
+            nonce: "00".into(),
+            expires_at: "soon".into(),
+            minutes: 30,
+            used: false,
+            code: "R4K2-9NMP".into(),
+            used_at: None,
+            acked: false,
+        });
+        let auth = Authority::from_device(&d);
+        let spec = auth.r#override.unwrap();
+        assert!(spec.code.is_empty());
+        assert_eq!(spec.hash, "abcd1234ffff");
+        let wire: Wire = Authority::from_device(&d).into();
+        match wire {
+            Wire::Authority {
+                r#override: Some(o),
+                ..
+            } => assert!(o.code.is_empty()),
+            other => panic!("expected Authority, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn apply_override_keeps_used_on_same_hash() {
+        let mut d = child_device();
+        d.r#override = Some(OverrideSpec {
+            hash: "abcd1234".into(),
+            used: true,
+            code: "SECRET".into(),
+            ..Default::default()
+        });
+        apply_override(
+            &mut d,
+            OverrideSpec {
+                hash: "abcd1234".into(),
+                used: false,
+                code: "SECRET".into(),
+                minutes: 30,
+                ..Default::default()
+            },
+        );
+        let spec = d.r#override.unwrap();
+        assert!(spec.used);
+        assert!(spec.code.is_empty());
+        assert_eq!(spec.minutes, 30);
+    }
+
+    #[test]
+    fn telemetry_prefix_acks_override() {
+        let mut peer = child_device();
+        peer.r#override = Some(OverrideSpec {
+            hash: "abcd1234ffff".into(),
+            acked: false,
+            ..Default::default()
+        });
+        let mut telem = peer.telemetry();
+        telem.override_hash_prefix = Some("abcd1234".into());
+        let mut asks = Vec::new();
+        merge_child_telemetry(&mut peer, &mut asks, None, &telem);
+        assert!(peer.r#override.unwrap().acked);
     }
 }
