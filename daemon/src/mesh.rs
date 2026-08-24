@@ -548,13 +548,22 @@ async fn handle_unknown(
     match action {
         AcceptAction::AllowUnknownPairAck => {
             if let Some(msg) = decoded {
-                if let Ok(bytes) = encode_frame(&msg) {
-                    if send.write_all(&bytes).await.is_ok() {
-                        let _ = send.finish();
+                let echoed = if let Ok(bytes) = encode_frame(&msg) {
+                    if send.write_all(&bytes).await.is_ok() && send.finish().is_ok() {
                         let _ = send.stopped().await;
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                if echoed {
+                    let _ = events.send(MeshEvent::IncomingUnknown { from, msg }).await;
+                } else {
+                    debug!(peer = %from, "pair ack echo failed");
+                    conn.close(0u32.into(), b"deny");
                 }
-                let _ = events.send(MeshEvent::IncomingUnknown { from, msg }).await;
             }
         }
         AcceptAction::IgnoreTag => {
