@@ -86,15 +86,7 @@ async fn main() -> anyhow::Result<()> {
         },
         Commands::Ask { minutes } => Rpc::Ask { minutes },
         Commands::Policy { action } => match action {
-            PolicyCmd::Set {
-                id,
-                limit,
-                bedtime,
-            } => Rpc::PolicySet {
-                id,
-                limit,
-                bedtime,
-            },
+            PolicyCmd::Set { id, limit, bedtime } => Rpc::PolicySet { id, limit, bedtime },
         },
     };
 

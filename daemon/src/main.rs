@@ -1,9 +1,10 @@
 use chrono::Datelike;
 use hearth::hypr;
 use hearth::ipc;
-use hearth::mesh::Mesh;
+use hearth::mesh::{self, Mesh};
+use hearth::migrate;
 use hearth::pairing;
-use hearth::proto::{Pairing, PathKind, Role, Rpc, RpcReply, TimeAsk};
+use hearth::proto::{Pairing, PathKind, Role, Rpc, RpcReply, TimeAsk, SCHEMA_V2};
 use hearth::screen_time;
 use hearth::store::{self, Household};
 use hearth::updates;
@@ -23,8 +24,7 @@ struct App {
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::from_default_env()
-                .add_directive("hearth=info".parse()?),
+            tracing_subscriber::EnvFilter::from_default_env().add_directive("hearth=info".parse()?),
         )
         .init();
 
@@ -35,9 +35,19 @@ async fn main() -> anyhow::Result<()> {
     } else {
         Household::new(role, whoami())
     };
+    let was_v1 = household.schema < SCHEMA_V2;
+    migrate::apply_v1_schedules_if_needed(&mut household);
 
-    let mesh = Mesh::bind().await?;
-    household.self_device.endpoint_id = mesh.id_hex();
+    let key_path = store::endpoint_key_path()?;
+    let secret = mesh::load_or_create_key(&key_path)?;
+    let mesh = Mesh::bind(secret).await?;
+    let endpoint_id = mesh.id_hex();
+    household.self_device.endpoint_id = endpoint_id.clone();
+    migrate::rekey(&mut household, &endpoint_id);
+    household.schema = SCHEMA_V2;
+    if was_v1 && path.exists() {
+        let _ = store::backup_v1_once(&path);
+    }
     store::save(&path, &household)?;
     info!(id = %household.self_device.endpoint_id, "hearthd listening");
 
@@ -220,11 +230,7 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             });
             Ok(())
         }
-        Rpc::PolicySet {
-            id,
-            limit,
-            bedtime,
-        } => {
+        Rpc::PolicySet { id, limit, bedtime } => {
             if let Some(d) = g.household.peer_mut(&id) {
                 if let Some(n) = limit {
                     d.limit_minutes = n;
