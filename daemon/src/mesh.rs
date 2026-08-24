@@ -106,6 +106,7 @@ pub enum MeshEvent {
         from: EndpointId,
         msg: Wire,
     },
+    PairingRateLimited,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -247,7 +248,7 @@ pub async fn bind(secret: SecretKey) -> anyhow::Result<(MeshHandle, mpsc::Receiv
     Ok(spawn_mesh(endpoint))
 }
 
-fn spawn_mesh(endpoint: Endpoint) -> (MeshHandle, mpsc::Receiver<MeshEvent>) {
+pub(crate) fn spawn_mesh(endpoint: Endpoint) -> (MeshHandle, mpsc::Receiver<MeshEvent>) {
     let id = endpoint.id();
     let (cmd_tx, cmd_rx) = mpsc::channel(128);
     let (ev_tx, ev_rx) = mpsc::channel(128);
@@ -490,17 +491,25 @@ async fn handle_unknown(
             return;
         }
     };
-    let action = {
+    let (action, exhausted) = {
         let mut g = pairing.lock().expect("pairing gate");
         let action = accept_action(false, g.code.as_deref(), decoded.as_ref(), g.fails);
+        let mut exhausted = false;
         if action == AcceptAction::Close
             && matches!(decoded, Some(Wire::PairAck { .. }))
             && g.code.is_some()
         {
             g.fails = g.fails.saturating_add(1);
+            if g.fails >= 5 {
+                g.code = None;
+                exhausted = true;
+            }
         }
-        action
+        (action, exhausted)
     };
+    if exhausted {
+        let _ = events.send(MeshEvent::PairingRateLimited).await;
+    }
     match action {
         AcceptAction::AllowUnknownPairAck => {
             if let Some(msg) = decoded {
@@ -898,6 +907,65 @@ impl FrameReader {
 }
 
 #[cfg(test)]
+pub(crate) async fn bind_memory_pair() -> (
+    MeshHandle,
+    mpsc::Receiver<MeshEvent>,
+    MeshHandle,
+    mpsc::Receiver<MeshEvent>,
+) {
+    use iroh::address_lookup::MemoryLookup;
+    use iroh::RelayMode;
+    let lookup = MemoryLookup::new();
+    let a_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(lookup.clone())
+        .alpns(vec![ALPN.to_vec()])
+        .secret_key(SecretKey::generate())
+        .bind()
+        .await
+        .expect("bind a");
+    let b_ep = Endpoint::builder(presets::Minimal)
+        .relay_mode(RelayMode::Disabled)
+        .address_lookup(lookup.clone())
+        .alpns(vec![ALPN.to_vec()])
+        .secret_key(SecretKey::generate())
+        .bind()
+        .await
+        .expect("bind b");
+    for _ in 0..50 {
+        if !a_ep.addr().addrs.is_empty() && !b_ep.addr().addrs.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    lookup.add_endpoint_info(a_ep.addr());
+    lookup.add_endpoint_info(b_ep.addr());
+    let (a, a_ev) = spawn_mesh(a_ep);
+    let (b, b_ev) = spawn_mesh(b_ep);
+    (a, a_ev, b, b_ev)
+}
+
+#[cfg(test)]
+pub(crate) async fn recv_until(
+    ev: &mut mpsc::Receiver<MeshEvent>,
+    pred: impl Fn(&MeshEvent) -> bool,
+) -> MeshEvent {
+    let deadline = tokio::time::sleep(Duration::from_secs(15));
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            msg = ev.recv() => {
+                let msg = msg.expect("event stream closed");
+                if pred(&msg) {
+                    return msg;
+                }
+            }
+            _ = &mut deadline => panic!("timed out waiting for mesh event"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::proto::{Device, Role, Telemetry};
@@ -1047,33 +1115,7 @@ mod tests {
         MeshHandle,
         mpsc::Receiver<MeshEvent>,
     ) {
-        let lookup = MemoryLookup::new();
-        let a_ep = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .address_lookup(lookup.clone())
-            .alpns(vec![ALPN.to_vec()])
-            .secret_key(SecretKey::generate())
-            .bind()
-            .await
-            .expect("bind a");
-        let b_ep = Endpoint::builder(presets::Minimal)
-            .relay_mode(RelayMode::Disabled)
-            .address_lookup(lookup.clone())
-            .alpns(vec![ALPN.to_vec()])
-            .secret_key(SecretKey::generate())
-            .bind()
-            .await
-            .expect("bind b");
-        for _ in 0..50 {
-            if !a_ep.addr().addrs.is_empty() && !b_ep.addr().addrs.is_empty() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        lookup.add_endpoint_info(a_ep.addr());
-        lookup.add_endpoint_info(b_ep.addr());
-        let (a, a_ev) = spawn_mesh(a_ep);
-        let (b, b_ev) = spawn_mesh(b_ep);
+        let (a, a_ev, b, b_ev) = bind_memory_pair().await;
         let mut a_peers = BTreeSet::new();
         a_peers.insert(b.id());
         let mut b_peers = BTreeSet::new();
@@ -1081,25 +1123,6 @@ mod tests {
         a.set_peers(a_peers).await.unwrap();
         b.set_peers(b_peers).await.unwrap();
         (a, a_ev, b, b_ev)
-    }
-
-    async fn recv_until(
-        ev: &mut mpsc::Receiver<MeshEvent>,
-        pred: impl Fn(&MeshEvent) -> bool,
-    ) -> MeshEvent {
-        let deadline = tokio::time::sleep(Duration::from_secs(15));
-        tokio::pin!(deadline);
-        loop {
-            tokio::select! {
-                msg = ev.recv() => {
-                    let msg = msg.expect("event stream closed");
-                    if pred(&msg) {
-                        return msg;
-                    }
-                }
-                _ = &mut deadline => panic!("timed out waiting for mesh event"),
-            }
-        }
     }
 
     fn hb(n: u32) -> Wire {
@@ -1310,6 +1333,70 @@ mod tests {
             matches!(e, MeshEvent::Recv { msg: Wire::Heartbeat { telem }, .. } if telem.minutes_today == 3)
         })
         .await;
+
+        parent.shutdown().await;
+        child.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn five_failed_pair_acks_cancel_pairing() {
+        let (parent, mut parent_ev, child, mut _child_ev) = bind_memory_pair().await;
+        parent
+            .set_pairing(true, Some("K7M-P2Q".into()))
+            .await
+            .unwrap();
+        for i in 0..5 {
+            let code = format!("XXXXX{i}");
+            child
+                .send_sync(
+                    parent.id(),
+                    Wire::PairAck {
+                        code,
+                        device: test_device("guest"),
+                    },
+                )
+                .await
+                .expect("write failed ack");
+            // Reset reconnect backoff so the next unknown PairAck is not
+            // stuck behind 1s/2s/4s… waits that exceed SendSync's 10s.
+            let _ = child.drop_peer(parent.id()).await;
+        }
+        let deadline = tokio::time::sleep(Duration::from_secs(45));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                msg = parent_ev.recv() => {
+                    if matches!(msg.expect("event stream closed"), MeshEvent::PairingRateLimited) {
+                        break;
+                    }
+                }
+                _ = &mut deadline => panic!("timed out waiting for PairingRateLimited"),
+            }
+        }
+
+        child
+            .send_sync(
+                parent.id(),
+                Wire::PairAck {
+                    code: "K7M-P2Q".into(),
+                    device: test_device("guest"),
+                },
+            )
+            .await
+            .expect("write matching after cancel");
+        let stray = tokio::time::timeout(Duration::from_millis(400), parent_ev.recv()).await;
+        if let Ok(Some(ev)) = stray {
+            assert!(
+                !matches!(
+                    ev,
+                    MeshEvent::IncomingUnknown {
+                        msg: Wire::PairAck { .. },
+                        ..
+                    }
+                ),
+                "matching PairAck after 5 failures must not be accepted: {ev:?}"
+            );
+        }
 
         parent.shutdown().await;
         child.shutdown().await;

@@ -19,6 +19,7 @@ Panel {
   property bool cursorActive: false
   property string joinCode: ""
   property string screen: "home"
+  property double dismissArmedAt: 0
 
   readonly property color foreground: bar ? bar.foreground : Color.foreground
   readonly property color urgent: bar ? bar.urgent : Color.urgent
@@ -30,6 +31,13 @@ Panel {
   })
   readonly property var self: hearth.status.self || {}
   readonly property bool isParent: (hearth.status.role || self.role) === "parent"
+  readonly property var pairing: hearth.status.pairing || null
+  readonly property var qrRows: (pairing && pairing.qr) || []
+  readonly property int qrSize: qrRows.length
+  readonly property bool pairingHost: !!(hearth.status.pairing) && isParent
+  readonly property bool pairingGuest: !!(hearth.status.pairing) && !isParent && self.paired !== true
+  readonly property bool pairingJoin: root.screen === "pair-join" && !pairingGuest
+  readonly property bool meshReady: hearth.status.mesh_ready === true
   readonly property string heroMeta: {
     if (!hearth.installed) return "hearthd is not running"
     if (isParent) return Model.heroPhrase(phraseIndex)
@@ -39,7 +47,14 @@ Panel {
 
   Service { id: hearth }
 
-  function close() { root.controller.hide() }
+  function close() {
+    if (Date.now() < root.dismissArmedAt) return
+    root.controller.hide()
+  }
+
+  function armDismiss() {
+    root.dismissArmedAt = Date.now() + 250
+  }
 
   // Bar.qml sizes the slot from this root's implicit size. Without these
   // the icon loads, IPC works, and the slot is 0×0 — nothing to see.
@@ -54,7 +69,11 @@ Panel {
     function hide() { root.close() }
     function toggle() { root.toggle() }
     function refresh() { hearth.refresh() }
-    function pair() { hearth.pairCreate(); root.screen = "pair-host"; root.open() }
+    function pair() {
+      root.armDismiss()
+      Qt.callLater(function() { hearth.pairCreate() })
+      root.open()
+    }
   }
 
   BarIconButton {
@@ -101,8 +120,10 @@ Panel {
       onActivateRequested: {}
       onCloseRequested: root.close()
       onTextKey: function(t) {
-        if (t === "p" || t === "P") { hearth.pairCreate(); root.screen = "pair-host" }
-        else if (t === "r" || t === "R") hearth.refresh()
+        if (t === "p" || t === "P") {
+          root.armDismiss()
+          Qt.callLater(function() { hearth.pairCreate() })
+        } else if (t === "r" || t === "R") hearth.refresh()
       }
 
       Flickable {
@@ -229,9 +250,12 @@ Panel {
           }
 
           Button {
-            visible: root.screen === "home" && root.isParent
+            visible: root.screen === "home" && root.isParent && !root.pairingHost
             text: "Pair a system"
-            onClicked: { hearth.pairCreate(); root.screen = "pair-host" }
+            onClicked: {
+              root.armDismiss()
+              Qt.callLater(function() { hearth.pairCreate() })
+            }
           }
 
           Column {
@@ -253,14 +277,17 @@ Panel {
               onClicked: hearth.askMore(30)
             }
             Button {
-              visible: !self.paired
+              visible: !self.paired && !root.pairingGuest
               text: "Join with a code"
-              onClicked: root.screen = "pair-join"
+              onClicked: {
+                root.armDismiss()
+                root.screen = "pair-join"
+              }
             }
           }
 
           Column {
-            visible: root.screen === "pair-host"
+            visible: root.pairingHost
             width: parent.width
             spacing: Style.space(8)
             Text {
@@ -272,30 +299,121 @@ Panel {
               font.pixelSize: Style.font.bodySmall
             }
             Text {
-              text: (hearth.status.pairing && hearth.status.pairing.code) || "…"
+              visible: root.pairingHost && !root.meshReady
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "waiting for relay…"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+            Text {
+              text: (root.pairing && root.pairing.code) || "…"
               color: root.foreground
               font.family: root.fontFamily
               font.pixelSize: Style.font.heading
             }
+            Text {
+              visible: !!(root.pairing && root.pairing.ticket)
+              width: parent.width
+              wrapMode: Text.WrapAnywhere
+              text: (root.pairing && root.pairing.ticket) || ""
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Rectangle {
+              id: qrCanvas
+              visible: root.qrSize > 0
+              readonly property int moduleSize: root.qrSize > 0
+                ? Math.max(2, Math.floor(Style.space(180) / root.qrSize))
+                : 0
+              width: root.qrSize * moduleSize
+              height: width
+              color: "white"
+              radius: Style.space(4)
+              Grid {
+                anchors.fill: parent
+                columns: root.qrSize
+                Repeater {
+                  model: root.qrSize * root.qrSize
+                  Rectangle {
+                    required property int index
+                    readonly property int matrixRow: Math.floor(index / root.qrSize)
+                    readonly property int matrixColumn: index % root.qrSize
+                    width: qrCanvas.moduleSize
+                    height: qrCanvas.moduleSize
+                    color: (root.qrRows[matrixRow] && root.qrRows[matrixRow].charAt(matrixColumn) === "1") ? "#111111" : "transparent"
+                  }
+                }
+              }
+            }
+            Text {
+              visible: !!(root.pairing && root.pairing.guest_id)
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: Model.guestLabel(root.pairing)
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
             Button {
-              visible: !!(hearth.status.pairing && hearth.status.pairing.guest_id)
+              visible: !!(root.pairing && root.pairing.guest_id)
               text: "Trust this system"
               onClicked: hearth.pairConfirm()
             }
             Button {
               text: "Cancel"
-              onClicked: { hearth.pairCancel(); root.screen = "home" }
+              onClicked: {
+                root.armDismiss()
+                hearth.pairCancel()
+                root.screen = "home"
+              }
             }
           }
 
           Column {
-            visible: root.screen === "pair-join"
+            visible: root.pairingGuest
+            width: parent.width
+            spacing: Style.space(8)
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "Trust this system"
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: Model.guestLabel(root.pairing)
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+            Button {
+              text: "Trust this system"
+              onClicked: hearth.pairConfirm()
+            }
+            Button {
+              text: "Cancel"
+              onClicked: {
+                root.armDismiss()
+                hearth.pairCancel()
+                root.screen = "home"
+              }
+            }
+          }
+
+          Column {
+            visible: root.pairingJoin
             width: parent.width
             spacing: Style.space(8)
             TextField {
               id: codeField
               width: parent.width
-              placeholderText: "K7M-P2Q"
+              placeholderText: "K7M-P2Q or hearth1:…"
               onTextChanged: root.joinCode = text
             }
             Button {

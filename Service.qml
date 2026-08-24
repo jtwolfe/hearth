@@ -11,7 +11,8 @@ QtObject {
     self: {},
     devices: [],
     pairing: null,
-    asks: []
+    asks: [],
+    mesh_ready: false
   })
   property bool installed: false
   property bool busy: false
@@ -23,8 +24,18 @@ QtObject {
     statusProcess.running = true
   }
 
+  function applyActionStdout(text) {
+    if (!text || !String(text).trim()) return false
+    const parsed = Model.parseStatus(text)
+    if (!parsed || parsed.ok === false || !parsed.self) return false
+    root.status = parsed
+    root.installed = true
+    root.lastError = parsed.error || ""
+    return true
+  }
+
   function run(args) {
-    actionProcess.command = ["hearth"].concat(args)
+    actionProcess.command = ["hearth", "--json"].concat(args)
     root.busy = true
     actionProcess.running = true
   }
@@ -71,7 +82,9 @@ QtObject {
 
   property Process actionProcess: Process {
     stdout: StdioCollector {
-      onStreamFinished: root.refresh()
+      onStreamFinished: {
+        if (!root.applyActionStdout(text)) root.refresh()
+      }
     }
     stderr: StdioCollector {
       onStreamFinished: {
@@ -81,7 +94,6 @@ QtObject {
     }
     onExited: function() {
       root.busy = false
-      root.refresh()
     }
   }
 }

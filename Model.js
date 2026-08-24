@@ -41,6 +41,18 @@ function heroPhrase(index) {
   return phrases[Math.abs(index || 0) % phrases.length]
 }
 
+function shortId(id) {
+  if (!id) return ""
+  return String(id).slice(0, 8)
+}
+
+function guestLabel(pairing) {
+  if (!pairing) return ""
+  if (pairing.guest_name && String(pairing.guest_name).length)
+    return pairing.guest_name
+  return shortId(pairing.guest_id || pairing.guest_endpoint)
+}
+
 function hasAlert(status) {
   if (!status || !status.devices) return false
   if (status.asks && status.asks.length) return true
