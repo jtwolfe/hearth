@@ -42,11 +42,10 @@ async fn main() -> anyhow::Result<()> {
     let secret = mesh::load_or_create_key(&key_path)?;
     let mesh = Mesh::bind(secret).await?;
     let endpoint_id = mesh.id_hex();
-    household.self_device.endpoint_id = endpoint_id.clone();
-    migrate::rekey(&mut household, &endpoint_id);
+    migrate::apply_bound_id(&mut household, &endpoint_id);
     household.schema = SCHEMA_V2;
     if was_v1 && path.exists() {
-        let _ = store::backup_v1_once(&path);
+        store::backup_v1_once(&path)?;
     }
     store::save(&path, &household)?;
     info!(id = %household.self_device.endpoint_id, "hearthd listening");

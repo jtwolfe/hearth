@@ -1,6 +1,6 @@
 use crate::proto::{ChatMessage, Device, Schedule, SCHEMA_V2};
 use crate::store::Household;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use tracing::info;
 
 pub fn apply_v1_schedules_if_needed(household: &mut Household) {
@@ -16,6 +16,11 @@ pub fn apply_v1_schedules_if_needed(household: &mut Household) {
 fn apply_v1_schedule(device: &mut Device) {
     device.schedule = Schedule::from_v1(device.limit_minutes, &device.bedtime, &device.wake);
     device.date_key.clear();
+}
+
+/// Apply the bound endpoint id. Reads the pre-bind `self.endpoint_id` (ephemeral on v1).
+pub fn apply_bound_id(household: &mut Household, endpoint_id: &str) {
+    rekey(household, endpoint_id);
 }
 
 /// Canonical device id is the bound endpoint id. Drop peers keyed by a previous ephemeral id.
@@ -34,6 +39,7 @@ pub fn rekey(household: &mut Household, endpoint_id: &str) {
 
     let old_peers = std::mem::take(&mut household.peers);
     let mut kept = BTreeMap::new();
+    let mut dropped: BTreeSet<String> = BTreeSet::new();
     for (key, mut device) in old_peers {
         let stale = !old_self_eid.is_empty()
             && old_self_eid != endpoint_id
@@ -42,6 +48,11 @@ pub fn rekey(household: &mut Household, endpoint_id: &str) {
                 || device.endpoint_id == old_self_eid);
         if stale {
             info!(peer = %key, "rekey dropped stale peer");
+            dropped.insert(key);
+            dropped.insert(device.id);
+            if !device.endpoint_id.is_empty() {
+                dropped.insert(device.endpoint_id);
+            }
             continue;
         }
 
@@ -62,6 +73,7 @@ pub fn rekey(household: &mut Household, endpoint_id: &str) {
     }
     household.peers = kept;
 
+    household.asks.retain(|ask| !dropped.contains(&ask.from));
     for ask in &mut household.asks {
         if let Some(n) = rename.get(&ask.from) {
             ask.from = n.clone();
@@ -71,6 +83,9 @@ pub fn rekey(household: &mut Household, endpoint_id: &str) {
     let old_messages = std::mem::take(&mut household.messages);
     let mut messages: BTreeMap<String, Vec<ChatMessage>> = BTreeMap::new();
     for (key, mut thread) in old_messages {
+        if dropped.contains(&key) {
+            continue;
+        }
         for msg in &mut thread {
             if let Some(n) = rename.get(&msg.from) {
                 msg.from = n.clone();
@@ -241,7 +256,7 @@ mod tests {
             }],
         );
 
-        rekey(&mut h, &endpoint_id);
+        apply_bound_id(&mut h, &endpoint_id);
 
         assert_eq!(h.self_device.id, endpoint_id);
         assert_eq!(h.self_device.endpoint_id, endpoint_id);
@@ -266,10 +281,42 @@ mod tests {
         h.self_device.endpoint_id = old_eid.clone();
         h.peers
             .insert(old_eid.clone(), device(&old_eid, &old_eid, 0, "", "07:00"));
+        h.asks.push(TimeAsk {
+            id: "ask-ghost".into(),
+            from: old_eid.clone(),
+            from_name: "ghost".into(),
+            minutes: 30,
+        });
+        h.asks.push(TimeAsk {
+            id: "ask-self".into(),
+            from: "parent-host".into(),
+            from_name: "parent".into(),
+            minutes: 15,
+        });
+        h.messages.insert(
+            old_eid.clone(),
+            vec![ChatMessage {
+                id: "m-ghost".into(),
+                from: old_eid.clone(),
+                to: "parent-host".into(),
+                body: "stale".into(),
+                ts: String::new(),
+                read: false,
+            }],
+        );
 
-        rekey(&mut h, &new_id);
+        // Production order: apply_bound_id without clobbering self.endpoint_id first.
+        apply_bound_id(&mut h, &new_id);
 
         assert_eq!(h.self_device.id, new_id);
+        assert_eq!(h.self_device.endpoint_id, new_id);
         assert!(h.peers.is_empty(), "stale pre-PR1 peer must be dropped");
+        assert_eq!(h.asks.len(), 1);
+        assert_eq!(h.asks[0].id, "ask-self");
+        assert_eq!(h.asks[0].from, new_id);
+        assert!(
+            h.messages.get(&old_eid).is_none(),
+            "ghost message thread must be dropped"
+        );
     }
 }
