@@ -237,12 +237,16 @@ mod tests {
             from: "kid-host".into(),
             from_name: "kid".into(),
             minutes: 30,
+            granted_extra: None,
+            date_key: None,
         });
         h.asks.push(TimeAsk {
             id: "ask-2".into(),
             from: "parent-host".into(),
             from_name: "parent".into(),
             minutes: 15,
+            granted_extra: None,
+            date_key: None,
         });
         h.messages.insert(
             "kid-host".into(),
@@ -286,12 +290,16 @@ mod tests {
             from: old_eid.clone(),
             from_name: "ghost".into(),
             minutes: 30,
+            granted_extra: None,
+            date_key: None,
         });
         h.asks.push(TimeAsk {
             id: "ask-self".into(),
             from: "parent-host".into(),
             from_name: "parent".into(),
             minutes: 15,
+            granted_extra: None,
+            date_key: None,
         });
         h.messages.insert(
             old_eid.clone(),

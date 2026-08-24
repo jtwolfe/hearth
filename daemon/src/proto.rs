@@ -1,23 +1,36 @@
 use serde::{Deserialize, Serialize};
 
-pub const ALPN: &[u8] = b"hearth/0";
+pub const ALPN: &[u8] = b"hearth/1";
 pub const SOCKET_NAME: &str = "hearthd.sock";
 pub const SCHEMA_V2: u32 = 2;
+pub const MAX_FRAME: usize = 64 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Role {
+    #[default]
     Parent,
     Child,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum PathKind {
     Lan,
     Direct,
     Relay,
+    #[default]
     Offline,
+}
+
+impl PathKind {
+    pub fn place(self) -> &'static str {
+        match self {
+            Self::Lan => "home",
+            Self::Direct | Self::Relay => "school",
+            Self::Offline => "offline",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -121,9 +134,132 @@ pub struct OverrideSpec {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
-pub struct Outbox {}
+pub struct Grant {
+    #[serde(default)]
+    pub ask_id: Option<String>,
+    #[serde(default)]
+    pub extra_minutes: u32,
+    #[serde(default)]
+    pub date_key: String,
+}
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Authority {
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub schedule: Schedule,
+    #[serde(default)]
+    pub parent_lock: bool,
+    #[serde(default)]
+    pub extra_minutes: u32,
+    #[serde(default)]
+    pub date_key: String,
+    #[serde(default)]
+    pub r#override: Option<OverrideSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Telemetry {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub hostname: String,
+    #[serde(default)]
+    pub role: Role,
+    #[serde(default)]
+    pub tz: Option<String>,
+    #[serde(default)]
+    pub minutes_today: u32,
+    #[serde(default)]
+    pub extra_minutes: u32,
+    #[serde(default)]
+    pub app_class: Option<String>,
+    #[serde(default)]
+    pub app_title: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub lock_reason: Option<String>,
+    #[serde(default)]
+    pub override_until: Option<String>,
+    #[serde(default)]
+    pub override_hash_prefix: Option<String>,
+    #[serde(default)]
+    pub date_key: String,
+    #[serde(default)]
+    pub path: PathKind,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct Outbox {
+    #[serde(default)]
+    pub authority: Option<Authority>,
+    #[serde(default)]
+    pub grants: Vec<Grant>,
+    #[serde(default)]
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub asks: Vec<TimeAsk>,
+    #[serde(default)]
+    pub override_used: Option<String>,
+}
+
+impl Outbox {
+    pub fn frames(&self) -> Vec<Wire> {
+        let mut out = Vec::new();
+        if let Some(auth) = &self.authority {
+            out.push(auth.clone().into());
+        }
+        for g in &self.grants {
+            out.push(Wire::Grant {
+                ask_id: g.ask_id.clone(),
+                extra_minutes: g.extra_minutes,
+                date_key: g.date_key.clone(),
+            });
+        }
+        for m in &self.messages {
+            out.push(Wire::Message {
+                id: m.id.clone(),
+                body: m.body.clone(),
+                ts: m.ts.clone(),
+            });
+        }
+        for a in &self.asks {
+            out.push(Wire::Ask {
+                id: a.id.clone(),
+                minutes: a.minutes,
+                from_name: a.from_name.clone(),
+            });
+        }
+        if let Some(at) = &self.override_used {
+            out.push(Wire::OverrideUsed { at: at.clone() });
+        }
+        out
+    }
+
+    pub fn replace_authority(&mut self, auth: Authority) {
+        self.authority = Some(auth);
+    }
+
+    pub fn replace_ask(&mut self, ask: TimeAsk) {
+        self.asks = vec![ask];
+    }
+
+    pub fn on_grant_ack(&mut self, ask_id: &str) {
+        self.grants.retain(|g| g.ask_id.as_deref() != Some(ask_id));
+    }
+
+    pub fn on_message_ack(&mut self, id: &str) {
+        self.messages.retain(|m| m.id != id);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct ChatMessage {
     pub id: String,
     pub from: String,
@@ -173,12 +309,16 @@ pub struct Device {
     pub lock_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct TimeAsk {
     pub id: String,
     pub from: String,
     pub from_name: String,
     pub minutes: u32,
+    #[serde(default)]
+    pub granted_extra: Option<u32>,
+    #[serde(default)]
+    pub date_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,40 +339,86 @@ pub struct Status {
     pub devices: Vec<Device>,
     pub pairing: Option<Pairing>,
     pub asks: Vec<TimeAsk>,
+    #[serde(default)]
+    pub mesh_ready: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Wire {
     Hello {
-        device: Device,
+        telem: Telemetry,
     },
     Heartbeat {
-        device: Device,
+        telem: Telemetry,
+    },
+    Authority {
+        revision: u64,
+        schedule: Schedule,
+        parent_lock: bool,
+        extra_minutes: u32,
+        date_key: String,
+        #[serde(default)]
+        r#override: Option<OverrideSpec>,
     },
     Policy {
-        device_id: String,
-        limit_minutes: u32,
-        bedtime: String,
+        revision: u64,
+        schedule: Schedule,
     },
     Grant {
-        minutes: u32,
+        ask_id: Option<String>,
+        extra_minutes: u32,
+        date_key: String,
+    },
+    GrantAck {
+        ask_id: String,
+    },
+    Deny {
+        ask_id: String,
     },
     Lock {
         locked: bool,
+        reason: Option<String>,
     },
     Ask {
+        id: String,
         minutes: u32,
         from_name: String,
     },
     UpdatePush,
+    UpdateResult {
+        ok: bool,
+        error: Option<String>,
+    },
     PairOffer {
         code: String,
         ticket: String,
-    },
-    PairAck {
         endpoint_id: String,
         name: String,
+    },
+    PairAck {
+        code: String,
+        device: Device,
+    },
+    PairConfirm {
+        device: Device,
+    },
+    Message {
+        id: String,
+        body: String,
+        ts: String,
+    },
+    MessageAck {
+        id: String,
+    },
+    Override {
+        hash: String,
+        nonce: String,
+        expires_at: String,
+        minutes: u32,
+    },
+    OverrideUsed {
+        at: String,
     },
 }
 
@@ -276,4 +462,354 @@ pub struct RpcReply {
     pub error: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<Status>,
+}
+
+impl From<Authority> for Wire {
+    fn from(a: Authority) -> Self {
+        Wire::Authority {
+            revision: a.revision,
+            schedule: a.schedule,
+            parent_lock: a.parent_lock,
+            extra_minutes: a.extra_minutes,
+            date_key: a.date_key,
+            r#override: a.r#override,
+        }
+    }
+}
+
+impl Authority {
+    pub fn from_device(device: &Device) -> Self {
+        Self {
+            revision: device.schedule_revision,
+            schedule: device.schedule.clone(),
+            parent_lock: device.parent_lock,
+            extra_minutes: device.extra_minutes,
+            date_key: device.date_key.clone(),
+            r#override: device.r#override.clone(),
+        }
+    }
+}
+
+impl Device {
+    pub fn telemetry(&self) -> Telemetry {
+        Telemetry {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            hostname: self.hostname.clone(),
+            role: self.role.clone(),
+            tz: if self.tz.is_empty() {
+                None
+            } else {
+                Some(self.tz.clone())
+            },
+            minutes_today: self.minutes_today,
+            extra_minutes: self.extra_minutes,
+            app_class: self.app_class.clone(),
+            app_title: self.app_title.clone(),
+            update_available: self.update_available,
+            locked: self.locked,
+            lock_reason: self.lock_reason.clone(),
+            override_until: self.override_until.clone(),
+            override_hash_prefix: self.r#override.as_ref().and_then(|o| {
+                let prefix: String = o.hash.chars().take(8).collect();
+                if prefix.is_empty() {
+                    None
+                } else {
+                    Some(prefix)
+                }
+            }),
+            date_key: self.date_key.clone(),
+            path: self.path,
+        }
+    }
+
+    pub fn set_path(&mut self, path: PathKind) {
+        self.path = path;
+        self.place = path.place().into();
+    }
+}
+
+/// Set extra only when the frame's date_key equals the local DateKey.
+/// Do not `max`/`+=` with local — yesterday's extra must not become today's.
+pub fn apply_extra_for_date(device: &mut Device, date_key: &str, extra_minutes: u32) -> bool {
+    if date_key == device.date_key {
+        device.extra_minutes = extra_minutes;
+        true
+    } else {
+        false
+    }
+}
+
+/// Child applies a coalesced parent snapshot.
+pub fn apply_authority(device: &mut Device, auth: &Authority) {
+    if auth.revision > device.schedule_revision {
+        device.schedule_revision = auth.revision;
+        device.schedule = auth.schedule.clone();
+        denormalize_plan(device);
+    }
+    device.parent_lock = auth.parent_lock;
+    device.r#override = auth.r#override.clone();
+    let _ = apply_extra_for_date(device, &auth.date_key, auth.extra_minutes);
+}
+
+fn denormalize_plan(device: &mut Device) {
+    let plan = device.schedule.weekdays.mon.clone();
+    device.limit_minutes = plan.cap_minutes;
+    device.bedtime = plan.bedtime;
+    device.wake = plan.wake;
+}
+
+/// Parent copies child-owned telemetry. Does not adopt schedule/lock/override/stored extra.
+pub fn merge_child_telemetry(
+    peer: &mut Device,
+    asks: &mut Vec<TimeAsk>,
+    outbox: Option<&mut Outbox>,
+    telem: &Telemetry,
+) {
+    if peer.date_key != telem.date_key {
+        peer.date_key = telem.date_key.clone();
+        peer.extra_minutes = 0;
+        let from = peer.id.clone();
+        asks.retain(|a| a.from != from);
+        if let Some(ob) = outbox {
+            if let Some(auth) = &mut ob.authority {
+                auth.extra_minutes = 0;
+                auth.date_key = telem.date_key.clone();
+            }
+        }
+    }
+
+    peer.minutes_today = telem.minutes_today;
+    peer.app_class = telem.app_class.clone();
+    peer.app_title = telem.app_title.clone();
+    peer.update_available = telem.update_available;
+    if let Some(tz) = &telem.tz {
+        peer.tz = tz.clone();
+    }
+    peer.set_path(telem.path);
+    peer.online = true;
+    peer.locked = telem.locked;
+    peer.lock_reason = telem.lock_reason.clone();
+    peer.override_until = telem.override_until.clone();
+    if !telem.hostname.is_empty() {
+        peer.hostname = telem.hostname.clone();
+    }
+    if (peer.name.is_empty() || peer.name == peer.id) && !telem.name.is_empty() {
+        peer.name = telem.name.clone();
+    }
+
+    asks.retain(|a| {
+        if a.from != peer.id {
+            return true;
+        }
+        let Some(granted) = a.granted_extra else {
+            return true;
+        };
+        let same_day = a.date_key.as_deref() == Some(telem.date_key.as_str());
+        !(same_day && telem.extra_minutes >= granted)
+    });
+}
+
+pub fn encode_frame(msg: &Wire) -> anyhow::Result<Vec<u8>> {
+    let mut bytes = serde_json::to_vec(msg)?;
+    if bytes.len() > MAX_FRAME {
+        anyhow::bail!("frame too large");
+    }
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+/// `Ok(None)` is an unknown serde tag — log and ignore.
+pub fn decode_frame(line: &[u8]) -> anyhow::Result<Option<Wire>> {
+    if line.len() > MAX_FRAME {
+        anyhow::bail!("frame too large");
+    }
+    let value: serde_json::Value = serde_json::from_slice(line)?;
+    let kind = value.get("kind").and_then(|k| k.as_str()).unwrap_or("");
+    if !known_wire_kind(kind) {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::from_value(value)?))
+}
+
+fn known_wire_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "hello"
+            | "heartbeat"
+            | "authority"
+            | "policy"
+            | "grant"
+            | "grant_ack"
+            | "deny"
+            | "lock"
+            | "ask"
+            | "update_push"
+            | "update_result"
+            | "pair_offer"
+            | "pair_ack"
+            | "pair_confirm"
+            | "message"
+            | "message_ack"
+            | "override"
+            | "override_used"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn child_device() -> Device {
+        Device {
+            id: "child".into(),
+            name: "ada".into(),
+            hostname: "ada".into(),
+            role: Role::Child,
+            paired: true,
+            online: true,
+            place: "home".into(),
+            app_class: None,
+            app_title: None,
+            minutes_today: 10,
+            limit_minutes: 120,
+            extra_minutes: 30,
+            bedtime: "20:30".into(),
+            wake: "07:00".into(),
+            update_available: false,
+            locked: false,
+            endpoint_id: "child".into(),
+            path: PathKind::Lan,
+            schedule: Schedule::from_v1(120, "20:30", "07:00"),
+            schedule_revision: 1,
+            parent_lock: true,
+            r#override: Some(OverrideSpec {
+                hash: "abcd".into(),
+                ..Default::default()
+            }),
+            override_until: None,
+            date_key: "2026-08-24|07:00".into(),
+            tz: "America/Chicago".into(),
+            lock_reason: None,
+        }
+    }
+
+    #[test]
+    fn extra_sets_only_on_matching_date_key() {
+        let mut d = child_device();
+        assert!(!apply_extra_for_date(&mut d, "2026-08-23|07:00", 99));
+        assert_eq!(d.extra_minutes, 30);
+        assert!(apply_extra_for_date(&mut d, "2026-08-24|07:00", 45));
+        assert_eq!(d.extra_minutes, 45);
+    }
+
+    #[test]
+    fn extra_is_set_not_added() {
+        let mut d = child_device();
+        d.extra_minutes = 30;
+        let key = d.date_key.clone();
+        assert!(apply_extra_for_date(&mut d, &key, 30));
+        assert_eq!(d.extra_minutes, 30);
+    }
+
+    #[test]
+    fn parent_ignores_child_authority_fields_on_telemetry() {
+        let mut peer = child_device();
+        peer.schedule_revision = 5;
+        peer.parent_lock = true;
+        peer.extra_minutes = 15;
+        let mut telem = peer.telemetry();
+        telem.extra_minutes = 99;
+        telem.minutes_today = 40;
+        telem.app_title = Some("Firefox".into());
+        let mut asks = Vec::new();
+        merge_child_telemetry(&mut peer, &mut asks, None, &telem);
+        assert_eq!(peer.schedule_revision, 5);
+        assert!(peer.parent_lock);
+        assert_eq!(peer.extra_minutes, 15);
+        assert_eq!(peer.minutes_today, 40);
+        assert_eq!(peer.app_title.as_deref(), Some("Firefox"));
+        assert_eq!(peer.r#override.as_ref().unwrap().hash, "abcd");
+    }
+
+    #[test]
+    fn parent_date_key_change_zeros_extra_and_asks() {
+        let mut peer = child_device();
+        peer.extra_minutes = 30;
+        let mut asks = vec![TimeAsk {
+            id: "a1".into(),
+            from: peer.id.clone(),
+            from_name: "ada".into(),
+            minutes: 30,
+            granted_extra: Some(30),
+            date_key: Some(peer.date_key.clone()),
+        }];
+        let mut outbox = Outbox {
+            authority: Some(Authority {
+                extra_minutes: 30,
+                date_key: peer.date_key.clone(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut telem = peer.telemetry();
+        telem.date_key = "2026-08-25|07:00".into();
+        telem.extra_minutes = 0;
+        merge_child_telemetry(&mut peer, &mut asks, Some(&mut outbox), &telem);
+        assert_eq!(peer.date_key, "2026-08-25|07:00");
+        assert_eq!(peer.extra_minutes, 0);
+        assert!(asks.is_empty());
+        assert_eq!(outbox.authority.unwrap().extra_minutes, 0);
+    }
+
+    #[test]
+    fn telemetry_echo_dismisses_ask() {
+        let mut peer = child_device();
+        peer.extra_minutes = 30;
+        let mut asks = vec![TimeAsk {
+            id: "a1".into(),
+            from: peer.id.clone(),
+            from_name: "ada".into(),
+            minutes: 30,
+            granted_extra: Some(30),
+            date_key: Some(peer.date_key.clone()),
+        }];
+        let mut telem = peer.telemetry();
+        telem.extra_minutes = 30;
+        merge_child_telemetry(&mut peer, &mut asks, None, &telem);
+        assert!(asks.is_empty());
+        assert_eq!(peer.extra_minutes, 30);
+    }
+
+    #[test]
+    fn apply_authority_ignores_mismatched_extra() {
+        let mut d = child_device();
+        d.extra_minutes = 0;
+        let auth = Authority {
+            revision: 2,
+            extra_minutes: 60,
+            date_key: "yesterday".into(),
+            parent_lock: false,
+            ..Default::default()
+        };
+        apply_authority(&mut d, &auth);
+        assert_eq!(d.extra_minutes, 0);
+        assert!(!d.parent_lock);
+        assert_eq!(d.schedule_revision, 2);
+    }
+
+    #[test]
+    fn decode_unknown_tag_is_not_error() {
+        let frame = br#"{"kind":"future_thing","x":1}"#;
+        assert!(decode_frame(frame).unwrap().is_none());
+        let hello = encode_frame(&Wire::Heartbeat {
+            telem: Telemetry::default(),
+        })
+        .unwrap();
+        let line = &hello[..hello.len() - 1];
+        assert!(matches!(
+            decode_frame(line).unwrap(),
+            Some(Wire::Heartbeat { .. })
+        ));
+    }
 }

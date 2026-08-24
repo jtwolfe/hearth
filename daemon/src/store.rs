@@ -85,6 +85,7 @@ impl Household {
             devices,
             pairing,
             asks: self.asks.clone(),
+            mesh_ready: false,
         }
     }
 
