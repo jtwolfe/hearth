@@ -24,6 +24,11 @@ enum Commands {
         id: String,
         #[arg(long)]
         minutes: u32,
+        #[arg(long)]
+        ask_id: Option<String>,
+    },
+    Deny {
+        ask_id: String,
     },
     Lock {
         id: String,
@@ -114,7 +119,16 @@ async fn main() -> anyhow::Result<()> {
             PairCmd::Confirm { name } => Rpc::PairConfirm { name },
             PairCmd::Cancel => Rpc::PairCancel,
         },
-        Commands::Grant { id, minutes } => Rpc::Grant { id, minutes },
+        Commands::Grant {
+            id,
+            minutes,
+            ask_id,
+        } => Rpc::Grant {
+            id,
+            minutes,
+            ask_id,
+        },
+        Commands::Deny { ask_id } => Rpc::Deny { ask_id },
         Commands::Lock { id } => Rpc::Lock { id },
         Commands::Unlock { id } => Rpc::Unlock { id },
         Commands::Update { action } => match action {

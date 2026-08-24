@@ -252,7 +252,7 @@ Panel {
           }
 
           Repeater {
-            model: hearth.status.asks || []
+            model: root.isParent ? (hearth.status.asks || []) : []
             delegate: Rectangle {
               width: column.width
               implicitHeight: askCol.implicitHeight + Style.space(16)
@@ -277,7 +277,11 @@ Panel {
                   spacing: Style.space(8)
                   Button {
                     text: "Grant"
-                    onClicked: hearth.grant(modelData.from, modelData.minutes)
+                    onClicked: hearth.grant(modelData.from, modelData.minutes, modelData.id)
+                  }
+                  Button {
+                    text: "Deny"
+                    onClicked: hearth.deny(modelData.id)
                   }
                 }
               }

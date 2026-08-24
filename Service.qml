@@ -84,7 +84,12 @@ QtObject {
   function pairJoin(code) { run(["pair", "join", code]) }
   function pairConfirm() { run(["pair", "confirm"]) }
   function pairCancel() { run(["pair", "cancel"]) }
-  function grant(id, minutes) { run(["grant", id, "--minutes", String(minutes)]) }
+  function grant(id, minutes, askId) {
+    var args = ["grant", id, "--minutes", String(minutes)]
+    if (askId) args.push("--ask-id", String(askId))
+    run(args)
+  }
+  function deny(askId) { run(["deny", askId]) }
   function lockDevice(id) { run(["lock", id]) }
   function unlockDevice(id) { run(["unlock", id]) }
   function pushUpdate(id) { run(["update", "push", id]) }
