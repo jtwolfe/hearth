@@ -21,6 +21,7 @@ QtObject {
   property int inflightPollEpoch: 0
   property bool hintLocked: false
   property string hintReason: ""
+  property int hintGen: 0
   readonly property bool alert: Model.hasAlert(status)
   readonly property bool selfLocked: !!(status.self && status.self.locked === true)
 
@@ -46,6 +47,10 @@ QtObject {
   function applyLockPayload(payloadJson) {
     try {
       const p = JSON.parse(payloadJson)
+      const gen = Number(p.gen)
+      // Same rule as lock::hint_is_stale: ignore in-flight lock after unlock.
+      if (!isNaN(gen) && gen <= root.hintGen) return
+      if (!isNaN(gen)) root.hintGen = gen
       root.hintLocked = p.locked === true
       root.hintReason = p.reason || ""
       if (!root.hintLocked) root.hintReason = ""
@@ -55,15 +60,11 @@ QtObject {
     }
   }
 
-  function failOpenOverlay() {
+  function failOpen() {
     root.hintLocked = false
     root.hintReason = ""
-    const self = (root.status && root.status.self) || {}
-    if (self.locked === true) {
-      const next = Object.assign({}, root.status)
-      next.self = Object.assign({}, self, { locked: false })
-      root.status = next
-    }
+    root.hintGen = root.hintGen + 1
+    root.status = Model.parseStatus("")
   }
 
   function run(args) {
@@ -97,18 +98,18 @@ QtObject {
     running: true
     stdout: StdioCollector {
       onStreamFinished: {
-        if (root.busy) return
-        if (inflightPollEpoch !== statusEpoch) return
         if (!text || !String(text).trim()) {
-          root.failOpenOverlay()
+          root.failOpen()
           return
         }
         const parsed = Model.parseStatus(text)
-        if (!parsed || !parsed.self || parsed.ok === false) {
-          root.failOpenOverlay()
+        if (!parsed || parsed.ok === false || !parsed.self) {
+          root.failOpen()
           if (parsed && parsed.error) root.lastError = parsed.error
           return
         }
+        if (root.busy) return
+        if (inflightPollEpoch !== statusEpoch) return
         root.hintLocked = false
         root.hintReason = ""
         root.status = parsed
@@ -122,7 +123,10 @@ QtObject {
       }
     }
     onExited: function(code) {
-      if (code !== 0 && !root.installed) root.lastError = "hearthd is not running"
+      if (code !== 0) {
+        if (!root.installed) root.lastError = "hearthd is not running"
+        root.failOpen()
+      }
     }
   }
 
