@@ -646,10 +646,15 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     if expire_pairing(&mut g) {
                         expired = true;
                     } else {
+                        let hostname = if !device.hostname.is_empty() {
+                            Some(device.hostname.clone())
+                        } else {
+                            None
+                        };
                         let name = if !device.name.is_empty() && device.name != device.id {
                             Some(device.name)
-                        } else if !device.hostname.is_empty() {
-                            Some(device.hostname)
+                        } else if hostname.is_some() {
+                            hostname.clone()
                         } else if !device.name.is_empty() {
                             Some(device.name)
                         } else {
@@ -658,7 +663,9 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         if let Some(p) = g.household.pairing.as_mut() {
                             if pairing::codes_match(&p.code, &code) {
                                 let vacant = p.guest_id.is_none() && p.guest_endpoint.is_none();
-                                if pairing::record_guest_if_vacant(p, &from_id, name) && vacant {
+                                if pairing::record_guest_if_vacant(p, &from_id, name, hostname)
+                                    && vacant
+                                {
                                     persist(&g.household);
                                     refresh_peers = true;
                                 }
@@ -691,7 +698,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                 let flush = match msg {
                     Wire::Hello { telem } => {
                         apply_telem(&mut g, &id, &telem, path, local_is_parent);
-                        maybe_fill_guest_name(&mut g, &id, &telem.name);
+                        maybe_fill_guest_identity(&mut g, &id, &telem.name, &telem.hostname);
                         let extra = try_auto_complete(&mut g, &id);
                         if !extra.is_empty() {
                             refresh_peers = true;
@@ -891,7 +898,12 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         } else {
                             Some(device.name)
                         };
-                        maybe_fill_guest_name(&mut g, &id, name.as_deref().unwrap_or(""));
+                        maybe_fill_guest_identity(
+                            &mut g,
+                            &id,
+                            name.as_deref().unwrap_or(""),
+                            &device.hostname,
+                        );
                         let extra = try_auto_complete(&mut g, &id);
                         if !extra.is_empty() {
                             refresh_peers = true;
@@ -978,15 +990,18 @@ fn apply_telem(
     }
 }
 
-fn maybe_fill_guest_name(g: &mut App, from: &str, name: &str) {
-    if name.is_empty() {
-        return;
-    }
+fn maybe_fill_guest_identity(g: &mut App, from: &str, name: &str, hostname: &str) {
     if let Some(p) = g.household.pairing.as_mut() {
         let matches_guest =
             p.guest_id.as_deref() == Some(from) || p.guest_endpoint.as_deref() == Some(from);
-        if matches_guest && p.guest_name.as_deref().unwrap_or("").is_empty() {
+        if !matches_guest {
+            return;
+        }
+        if !name.is_empty() && p.guest_name.as_deref().unwrap_or("").is_empty() {
             p.guest_name = Some(name.to_string());
+        }
+        if !hostname.is_empty() && p.guest_hostname.as_deref().unwrap_or("").is_empty() {
+            p.guest_hostname = Some(hostname.to_string());
         }
     }
 }

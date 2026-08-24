@@ -227,6 +227,7 @@ pub fn mint(self_id: &str) -> Pairing {
         guest_id: None,
         guest_endpoint: None,
         guest_name: None,
+        guest_hostname: None,
         expires_at: expires_at_rfc3339(),
         qr: Vec::new(),
         words: Vec::new(),
@@ -253,16 +254,32 @@ pub fn with_qr(mut p: Pairing) -> Pairing {
     p
 }
 
-pub fn record_guest(p: &mut Pairing, from: &str, name: Option<String>) {
+pub fn record_guest(
+    p: &mut Pairing,
+    from: &str,
+    name: Option<String>,
+    hostname: Option<String>,
+) {
     p.guest_id = Some(from.to_string());
     p.guest_endpoint = Some(from.to_string());
     if let Some(n) = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
         p.guest_name = Some(n);
     }
+    if let Some(h) = hostname
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        p.guest_hostname = Some(h);
+    }
 }
 
 /// First guest wins. Returns false when a *different* endpoint already occupies guest_*.
-pub fn record_guest_if_vacant(p: &mut Pairing, from: &str, name: Option<String>) -> bool {
+pub fn record_guest_if_vacant(
+    p: &mut Pairing,
+    from: &str,
+    name: Option<String>,
+    hostname: Option<String>,
+) -> bool {
     if let Some(existing) = p.guest_id.as_deref().or(p.guest_endpoint.as_deref()) {
         if existing != from {
             return false;
@@ -272,9 +289,17 @@ pub fn record_guest_if_vacant(p: &mut Pairing, from: &str, name: Option<String>)
                 p.guest_name = Some(n);
             }
         }
+        if p.guest_hostname.as_deref().unwrap_or("").trim().is_empty() {
+            if let Some(h) = hostname
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                p.guest_hostname = Some(h);
+            }
+        }
         return true;
     }
-    record_guest(p, from, name);
+    record_guest(p, from, name, hostname);
     true
 }
 
@@ -466,9 +491,14 @@ mod tests {
     fn guest_label_falls_back_to_short_id() {
         let mut p = mint("abcdef0123456789");
         assert_eq!(guest_label(&p), "");
-        record_guest(&mut p, "abcdef0123456789deadbeef", None);
+        record_guest(&mut p, "abcdef0123456789deadbeef", None, None);
         assert_eq!(guest_label(&p), "abcdef01");
-        record_guest(&mut p, "abcdef0123456789deadbeef", Some("Ada".into()));
+        record_guest(
+            &mut p,
+            "abcdef0123456789deadbeef",
+            Some("Ada".into()),
+            Some("LuxNoir".into()),
+        );
         assert_eq!(guest_label(&p), "Ada");
     }
 
@@ -478,17 +508,20 @@ mod tests {
         assert!(record_guest_if_vacant(
             &mut p,
             "child-a",
-            Some("Ada".into())
+            Some("Ada".into()),
+            Some("LuxNoir".into()),
         ));
         assert_eq!(p.guest_id.as_deref(), Some("child-a"));
         assert!(!record_guest_if_vacant(
             &mut p,
             "child-b",
-            Some("Bea".into())
+            Some("Bea".into()),
+            None,
         ));
         assert_eq!(p.guest_id.as_deref(), Some("child-a"));
         assert_eq!(p.guest_name.as_deref(), Some("Ada"));
-        assert!(record_guest_if_vacant(&mut p, "child-a", None));
+        assert_eq!(p.guest_hostname.as_deref(), Some("LuxNoir"));
+        assert!(record_guest_if_vacant(&mut p, "child-a", None, None));
         assert_eq!(p.guest_name.as_deref(), Some("Ada"));
     }
 
@@ -533,7 +566,7 @@ mod tests {
     fn trust_does_not_require_name() {
         let mut h = Household::new(Role::Parent, "p".into());
         let mut p = mint("parentid");
-        record_guest(&mut p, "childid01deadbeef", None);
+        record_guest(&mut p, "childid01deadbeef", None, None);
         h.pairing = Some(p);
         let peer = h.trust_pairing(None).unwrap();
         assert_eq!(peer.id, "childid01deadbeef");

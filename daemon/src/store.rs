@@ -135,6 +135,7 @@ impl Household {
             guest_id: Some(join.parent_id.clone()),
             guest_endpoint: Some(join.parent_id.clone()),
             guest_name: join.parent_name.clone(),
+            guest_hostname: None,
             expires_at: crate::pairing::expires_at_rfc3339(),
             qr: Vec::new(),
             words: Vec::new(),
@@ -160,7 +161,13 @@ impl Household {
             .or(p.guest_endpoint.clone())
             .expect("guest");
         let endpoint = p.guest_endpoint.clone().unwrap_or_else(|| id.clone());
-        let hostname = p.guest_name.clone().unwrap_or_default();
+        let hostname = p
+            .guest_hostname
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("")
+            .to_string();
         let label = name
             .as_deref()
             .map(str::trim)

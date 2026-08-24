@@ -59,6 +59,53 @@ function threadTail(device, n) {
   return msgs.slice(msgs.length - n)
 }
 
+function lookupDevice(status, id) {
+  if (!status || !id) return null
+  var self = status.self || {}
+  if (self.id === id || self.endpoint_id === id) return self
+  var devices = status.devices || []
+  for (var i = 0; i < devices.length; i++) {
+    if (devices[i].id === id || devices[i].endpoint_id === id) return devices[i]
+  }
+  return null
+}
+
+function deviceLabel(d) {
+  if (!d) return ""
+  var user = String(d.name || "").trim()
+  var host = String(d.hostname || "").trim()
+  if (user && host && user !== host) return user + "@" + host
+  return user || host || shortId(d.id)
+}
+
+function messageByline(msg, status) {
+  if (!msg) return ""
+  var d = lookupDevice(status, msg.from)
+  var label = deviceLabel(d)
+  return label || shortId(msg.from)
+}
+
+function threadVisible(device, selfId, perSide) {
+  var msgs = (device && device.messages) || []
+  perSide = perSide || 5
+  var mine = []
+  var theirs = []
+  for (var i = 0; i < msgs.length; i++) {
+    if (msgs[i].from === selfId) mine.push(i)
+    else theirs.push(i)
+  }
+  mine = mine.slice(-perSide)
+  theirs = theirs.slice(-perSide)
+  var keep = {}
+  for (i = 0; i < mine.length; i++) keep[mine[i]] = true
+  for (i = 0; i < theirs.length; i++) keep[theirs[i]] = true
+  var out = []
+  for (i = 0; i < msgs.length; i++) {
+    if (keep[i]) out.push(msgs[i])
+  }
+  return out
+}
+
 function latestUnreadBody(status, selfId) {
   if (!status) return ""
   var latest = ""
@@ -263,8 +310,11 @@ function shortId(id) {
 
 function guestLabel(pairing) {
   if (!pairing) return ""
-  if (pairing.guest_name && String(pairing.guest_name).length)
-    return pairing.guest_name
+  var user = String(pairing.guest_name || "").trim()
+  var host = String(pairing.guest_hostname || "").trim()
+  if (user && host && user !== host) return user + "@" + host
+  if (user) return user
+  if (host) return host
   return shortId(pairing.guest_id || pairing.guest_endpoint)
 }
 
