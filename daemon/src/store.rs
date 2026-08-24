@@ -1,20 +1,40 @@
-use crate::proto::{Device, PathKind, Role, Status, TimeAsk};
+use crate::proto::{
+    ChatMessage, Device, Outbox, Pairing, PathKind, Role, Schedule, Status, TimeAsk, SCHEMA_V2,
+};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Household {
+    #[serde(default)]
+    pub schema: u32,
     pub role: Role,
     pub self_device: Device,
     pub peers: BTreeMap<String, Device>,
     pub asks: Vec<TimeAsk>,
+    #[serde(default)]
+    pub messages: BTreeMap<String, Vec<ChatMessage>>,
+    #[serde(default)]
+    pub outbox: BTreeMap<String, Outbox>,
+    #[serde(default)]
+    pub pairing: Option<Pairing>,
 }
 
 impl Household {
     pub fn new(role: Role, name: String) -> Self {
         let hostname = hostname();
+        let is_child = matches!(role, Role::Child);
+        let limit_minutes = if is_child { 120 } else { 0 };
+        let bedtime = if is_child {
+            "20:30".into()
+        } else {
+            String::new()
+        };
+        let wake = String::from("07:00");
         let self_device = Device {
             id: hostname.clone(),
             name,
@@ -26,24 +46,32 @@ impl Household {
             app_class: None,
             app_title: None,
             minutes_today: 0,
-            limit_minutes: if matches!(role, Role::Child) { 120 } else { 0 },
+            limit_minutes,
             extra_minutes: 0,
-            bedtime: if matches!(role, Role::Child) {
-                "20:30".into()
-            } else {
-                String::new()
-            },
-            wake: "07:00".into(),
+            bedtime: bedtime.clone(),
+            wake: wake.clone(),
             update_available: false,
             locked: false,
             endpoint_id: String::new(),
             path: PathKind::Lan,
+            schedule: Schedule::from_v1(limit_minutes, &bedtime, &wake),
+            schedule_revision: 0,
+            parent_lock: false,
+            r#override: None,
+            override_until: None,
+            date_key: String::new(),
+            tz: String::new(),
+            lock_reason: None,
         };
         Self {
+            schema: SCHEMA_V2,
             role,
             self_device,
             peers: BTreeMap::new(),
             asks: Vec::new(),
+            messages: BTreeMap::new(),
+            outbox: BTreeMap::new(),
+            pairing: None,
         }
     }
 
@@ -70,8 +98,8 @@ impl Household {
 }
 
 pub fn data_dir() -> anyhow::Result<PathBuf> {
-    let base = directories::ProjectDirs::from("org", "omarchy", "hearth")
-        .context("project dirs")?;
+    let base =
+        directories::ProjectDirs::from("org", "omarchy", "hearth").context("project dirs")?;
     let dir = base.data_dir();
     std::fs::create_dir_all(dir)?;
     Ok(dir.to_path_buf())
@@ -83,17 +111,68 @@ pub fn load(path: &Path) -> anyhow::Result<Household> {
 }
 
 pub fn save(path: &Path, household: &Household) -> anyhow::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    let bytes = serde_json::to_vec_pretty(household)?;
+    write_bytes_600(path, &bytes)
+}
+
+/// Copy `household.json` to `household.json.bak-v1` once, before the first schema-2 save.
+pub fn backup_v1_once(path: &Path) -> anyhow::Result<()> {
+    if !path.exists() {
+        return Ok(());
     }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec_pretty(household)?)?;
-    std::fs::rename(tmp, path)?;
+    let bak = path.with_file_name("household.json.bak-v1");
+    if bak.exists() {
+        return Ok(());
+    }
+    std::fs::copy(path, bak).context("backup household.json.bak-v1")?;
     Ok(())
 }
 
 pub fn household_path() -> anyhow::Result<PathBuf> {
     Ok(data_dir()?.join("household.json"))
+}
+
+pub fn endpoint_key_path() -> anyhow::Result<PathBuf> {
+    Ok(data_dir()?.join("endpoint.key"))
+}
+
+pub(crate) fn write_bytes_600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts
+            .open(&tmp)
+            .with_context(|| format!("open {}", tmp.display()))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+    }
+    set_mode_600(&tmp)?;
+    std::fs::rename(&tmp, path).with_context(|| format!("rename {}", path.display()))?;
+    set_mode_600(path)?;
+    Ok(())
+}
+
+fn set_mode_600(path: &Path) -> anyhow::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)?.permissions();
+        perms.set_mode(0o600);
+        std::fs::set_permissions(path, perms)?;
+    }
+    let _ = path;
+    Ok(())
 }
 
 fn hostname() -> String {
@@ -102,4 +181,39 @@ fn hostname() -> String {
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "omarchy".into())
+}
+
+#[cfg(test)]
+pub(crate) fn test_dir() -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let p = std::env::temp_dir().join(format!(
+        "hearth-test-{}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&p).unwrap();
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[cfg(unix)]
+    fn household_json_created_0o600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir();
+        let path = dir.join("household.json");
+        let h = Household::new(Role::Parent, "ada".into());
+        save(&path, &h).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

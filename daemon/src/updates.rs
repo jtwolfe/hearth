@@ -4,14 +4,13 @@ use std::process::{Command, Stdio};
 /// (exit 0 = updates exist). `omarchy-update --check` is not a real flag — it
 /// starts the interactive updater and can hang a systemd unit on `gum confirm`.
 pub fn update_available() -> bool {
-    match Command::new("omarchy-update-available")
+    if let Ok(status) = Command::new("omarchy-update-available")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
     {
-        Ok(status) => return status.success(),
-        Err(_) => {}
+        return status.success();
     }
     Command::new("checkupdates")
         .arg("--nocolor")
