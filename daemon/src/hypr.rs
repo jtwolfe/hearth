@@ -21,11 +21,28 @@ struct ActiveWindow {
 
 fn socket_path() -> anyhow::Result<PathBuf> {
     let runtime = env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| "/tmp".into());
-    let sig = env::var("HYPRLAND_INSTANCE_SIGNATURE").context("not running under Hyprland")?;
-    Ok(PathBuf::from(runtime)
-        .join("hypr")
-        .join(sig)
-        .join(".socket.sock"))
+    let hypr = PathBuf::from(runtime).join("hypr");
+    if let Ok(sig) = env::var("HYPRLAND_INSTANCE_SIGNATURE") {
+        let path = hypr.join(sig).join(".socket.sock");
+        if path.exists() {
+            return Ok(path);
+        }
+    }
+    // User systemd units do not inherit the compositor environment. Prefer
+    // the env var when it is set, otherwise the newest live Hyprland socket.
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(&hypr) {
+        for entry in entries.flatten() {
+            let path = entry.path().join(".socket.sock");
+            let Ok(meta) = path.metadata() else { continue };
+            let Ok(mtime) = meta.modified() else { continue };
+            if best.as_ref().map(|(t, _)| mtime > *t).unwrap_or(true) {
+                best = Some((mtime, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path)
+        .context("not running under Hyprland")
 }
 
 pub fn active_window() -> anyhow::Result<Focus> {

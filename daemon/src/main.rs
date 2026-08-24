@@ -54,17 +54,32 @@ async fn main() -> anyhow::Result<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             interval.tick().await;
+            // Blocking subprocesses and Hyprland IPC must not hold the household
+            // lock — a stuck `omarchy-update` used to freeze every `hearth status`.
+            let update_available = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                tokio::task::spawn_blocking(updates::update_available),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+            let focus = tokio::task::spawn_blocking(hypr::active_window)
+                .await
+                .ok()
+                .and_then(Result::ok);
+
             let mut g = tick_app.lock().await;
             let app = &mut *g;
             screen_time::rollover_if_needed(&mut app.last_day, &mut app.household);
             screen_time::tick(&mut app.household);
-            app.household.self_device.update_available = updates::update_available();
+            app.household.self_device.update_available = update_available;
             if app.household.self_device.locked {
                 let _ = std::process::Command::new("loginctl")
                     .args(["lock-session"])
                     .status();
             }
-            if let Ok(focus) = hypr::active_window() {
+            if let Some(focus) = focus {
                 if !app.household.self_device.locked {
                     app.household.self_device.app_class = focus.class;
                     app.household.self_device.app_title = focus.title;
@@ -94,6 +109,25 @@ async fn main() -> anyhow::Result<()> {
 }
 
 async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
+    if matches!(rpc, Rpc::UpdatePush { .. }) {
+        let result = tokio::task::spawn_blocking(updates::apply_update)
+            .await
+            .unwrap_or_else(|e| Err(anyhow::anyhow!("update task: {e}")));
+        let g = app.lock().await;
+        return match result {
+            Ok(_) => RpcReply {
+                ok: true,
+                error: None,
+                status: Some(g.household.status(g.pairing.clone())),
+            },
+            Err(e) => RpcReply {
+                ok: false,
+                error: Some(e.to_string()),
+                status: Some(g.household.status(g.pairing.clone())),
+            },
+        };
+    }
+
     let mut g = app.lock().await;
     let result: anyhow::Result<()> = match rpc {
         Rpc::Status => Ok(()),
@@ -125,7 +159,7 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                 }
             } else {
                 Err(anyhow::anyhow!(
-                    "no household is pairing — start from the parent laptop"
+                    "no household is pairing — start from the parent system"
                 ))
             }
         }
@@ -174,7 +208,7 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             }
             Ok(())
         }
-        Rpc::UpdatePush { id: _ } => updates::apply_update().map(|_| ()),
+        Rpc::UpdatePush { .. } => Ok(()),
         Rpc::Ask { minutes } => {
             let from = g.household.self_device.id.clone();
             let from_name = g.household.self_device.name.clone();
