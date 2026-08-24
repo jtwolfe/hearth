@@ -207,6 +207,8 @@ pub struct Outbox {
     pub asks: Vec<TimeAsk>,
     #[serde(default)]
     pub override_used: Option<String>,
+    #[serde(default)]
+    pub update_push: bool,
 }
 
 impl Outbox {
@@ -239,6 +241,9 @@ impl Outbox {
         if let Some(at) = &self.override_used {
             out.push(Wire::OverrideUsed { at: at.clone() });
         }
+        if self.update_push {
+            out.push(Wire::UpdatePush);
+        }
         out
     }
 
@@ -256,6 +261,10 @@ impl Outbox {
 
     pub fn on_message_ack(&mut self, id: &str) {
         self.messages.retain(|m| m.id != id);
+    }
+
+    pub fn on_update_result(&mut self) {
+        self.update_push = false;
     }
 }
 
@@ -898,6 +907,18 @@ mod tests {
         assert!(!d.parent_lock);
         assert!(!d.locked);
         assert_eq!(d.schedule_revision, 2);
+    }
+
+    #[test]
+    fn outbox_frames_include_update_push() {
+        let mut ob = Outbox {
+            update_push: true,
+            ..Default::default()
+        };
+        assert!(ob.frames().iter().any(|w| matches!(w, Wire::UpdatePush)));
+        ob.on_update_result();
+        assert!(!ob.update_push);
+        assert!(ob.frames().is_empty());
     }
 
     #[test]

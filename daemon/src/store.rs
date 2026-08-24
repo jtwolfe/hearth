@@ -267,6 +267,36 @@ impl Household {
             reason: if locked { Some("parent".into()) } else { None },
         })
     }
+
+    /// Queue `Wire::UpdatePush` for a peer, or apply on this system when `id` is self.
+    /// Targeting a child never implies local `omarchy-update -y`.
+    pub fn push_update(&mut self, id: &str) -> anyhow::Result<UpdatePushPlan> {
+        if self.self_device.id == id || self.self_device.endpoint_id == id {
+            return Ok(UpdatePushPlan::ApplyLocal);
+        }
+        if self.peers.contains_key(id) {
+            self.outbox.entry(id.to_string()).or_default().update_push = true;
+            return Ok(UpdatePushPlan::Send(id.to_string()));
+        }
+        anyhow::bail!("unknown system")
+    }
+
+    pub fn apply_update_result(&mut self, from: &str, ok: bool) {
+        if let Some(ob) = self.outbox.get_mut(from) {
+            ob.on_update_result();
+        }
+        if ok {
+            if let Some(peer) = self.peers.get_mut(from) {
+                peer.update_available = false;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdatePushPlan {
+    ApplyLocal,
+    Send(String),
 }
 
 pub fn data_dir() -> anyhow::Result<PathBuf> {
@@ -612,6 +642,34 @@ mod tests {
                 .unwrap()
                 .parent_lock
         );
+    }
+
+    #[test]
+    fn push_update_to_child_queues_outbox_not_local_apply() {
+        let mut h = Household::new(Role::Parent, "p".into());
+        h.self_device.id = "parent".into();
+        h.self_device.endpoint_id = "parent".into();
+        let mut kid = h.self_device.clone();
+        kid.id = "child".into();
+        kid.endpoint_id = "child".into();
+        kid.role = Role::Child;
+        kid.update_available = true;
+        h.peers.insert("child".into(), kid);
+        match h.push_update("child").unwrap() {
+            UpdatePushPlan::Send(id) => assert_eq!(id, "child"),
+            other => panic!("expected Send, got {other:?}"),
+        }
+        let ob = h.outbox.get("child").unwrap();
+        assert!(ob.update_push);
+        assert!(ob.frames().iter().any(|w| matches!(w, Wire::UpdatePush)));
+        assert!(matches!(
+            h.push_update("parent").unwrap(),
+            UpdatePushPlan::ApplyLocal
+        ));
+        assert!(h.push_update("nobody").is_err());
+        h.apply_update_result("child", true);
+        assert!(!h.outbox.get("child").unwrap().update_push);
+        assert!(!h.peers.get("child").unwrap().update_available);
     }
 
     #[test]
