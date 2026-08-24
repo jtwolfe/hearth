@@ -73,6 +73,16 @@ pub fn spawn(headline: String, body: String, urgency: Urgency, exec: Option<Stri
     });
 }
 
+/// Chat click-through. Always `-u normal` — never critical (lock / time's-up only).
+pub fn spawn_message(body: String) {
+    spawn(
+        "Hearth".into(),
+        body,
+        Urgency::Normal,
+        Some(PANEL_EXEC.into()),
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +129,14 @@ mod tests {
         std::env::set_var("HEARTH_NOTIFY", "0");
         send("Hearth", "should not pop", Urgency::Low, None);
         std::env::remove_var("HEARTH_NOTIFY");
+    }
+
+    #[test]
+    fn message_uses_normal_not_critical() {
+        let args = argv("Hearth", "dinner in 10", Urgency::Normal, Some(PANEL_EXEC));
+        assert!(args.contains(&"normal".into()));
+        assert!(!args.contains(&"critical".into()));
+        assert!(args.contains(&PANEL_EXEC.into()));
+        assert_eq!(args.last().map(String::as_str), Some("dinner in 10"));
     }
 }

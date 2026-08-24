@@ -314,6 +314,7 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
 
 async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     let mut outgoing: Option<(EndpointId, Wire)> = None;
+    let mut acks: Vec<(EndpointId, Wire)> = Vec::new();
     let mut hint_overlay = false;
     let mut send_best_effort = false;
 
@@ -528,6 +529,28 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             }
             Err(e) => Err(e),
         },
+        Rpc::MessageSend { id, body } => match g.household.send_message(&id, body) {
+            Ok(msg) => {
+                if let Some(to) = parse_eid(&id) {
+                    if to != g.mesh.id() {
+                        outgoing = Some((to, msg));
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        Rpc::MessageRead { id } => {
+            let ids = g.household.mark_thread_read(&id);
+            if let Some(to) = parse_eid(&id) {
+                if to != g.mesh.id() {
+                    for mid in ids {
+                        acks.push((to, Wire::MessageAck { id: mid }));
+                    }
+                }
+            }
+            Ok(())
+        }
     };
 
     persist(&g.household);
@@ -548,6 +571,9 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         if let Some(e) = &send_err {
             warn!("override send: {e:#}");
         }
+    }
+    for (to, msg) in acks {
+        let _ = mesh.send(to, msg).await;
     }
 
     let g = app.lock().await;
@@ -799,21 +825,16 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         body,
                         ts,
                     } => {
-                        let self_id = g.household.self_device.id.clone();
-                        let thread = g.household.messages.entry(id.clone()).or_default();
-                        thread.push(hearth::proto::ChatMessage {
-                            id: msg_id.clone(),
-                            from: id.clone(),
-                            to: self_id,
-                            body,
-                            ts,
-                            read: false,
-                        });
-                        if thread.len() > 50 {
-                            let extra = thread.len() - 50;
-                            thread.drain(..extra);
+                        match g.household.ingest_message(&id, msg_id.clone(), body, ts) {
+                            store::IngestMessage::New { body } => {
+                                follow_up.push((from, Wire::MessageAck { id: msg_id }));
+                                notify::spawn_message(body);
+                            }
+                            store::IngestMessage::Duplicate => {
+                                follow_up.push((from, Wire::MessageAck { id: msg_id }));
+                            }
+                            store::IngestMessage::Rejected => {}
                         }
-                        follow_up.push((from, Wire::MessageAck { id: msg_id }));
                         false
                     }
                     Wire::MessageAck { id: msg_id } => {

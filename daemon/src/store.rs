@@ -60,6 +60,7 @@ impl Household {
             tz: String::new(),
             lock_reason: None,
             update_error: None,
+            messages: Vec::new(),
         };
         Self {
             schema: SCHEMA_V2,
@@ -79,6 +80,7 @@ impl Household {
         let mut devices: Vec<Device> = self.peers.values().cloned().collect();
         for d in &mut devices {
             crate::policy::denormalize_today(d);
+            d.messages = self.messages.get(&d.id).cloned().unwrap_or_default();
         }
         devices.insert(0, self_device.clone());
         let pairing = self.pairing.clone().and_then(|p| {
@@ -97,6 +99,7 @@ impl Household {
             asks: self.asks.clone(),
             mesh_ready,
             error: self.last_update_error(),
+            unread: self.unread_count(),
         }
     }
 
@@ -577,12 +580,112 @@ impl Household {
         };
         mark_override_used(spec, hash, at)
     }
+
+    pub fn unread_count(&self) -> u32 {
+        self.messages.values().flatten().filter(|m| !m.read).count() as u32
+    }
+
+    pub fn send_message(&mut self, to: &str, body: String) -> anyhow::Result<Wire> {
+        let body = crate::proto::validate_send_body(&body)?;
+        {
+            let peer = self
+                .peers
+                .get(to)
+                .ok_or_else(|| anyhow::anyhow!("unknown device"))?;
+            if !crate::proto::message_allowed(&self.role, &peer.role) {
+                anyhow::bail!("messages are parent and child only");
+            }
+        }
+        let id = crate::proto::new_msg_id();
+        let ts = crate::proto::utc_rfc3339();
+        let msg = ChatMessage {
+            id: id.clone(),
+            from: self.self_device.id.clone(),
+            to: to.to_string(),
+            body: body.clone(),
+            ts: ts.clone(),
+            read: true,
+        };
+        let thread = self.messages.entry(to.to_string()).or_default();
+        crate::proto::push_thread(thread, msg.clone());
+        self.outbox
+            .entry(to.to_string())
+            .or_default()
+            .messages
+            .push(msg);
+        Ok(Wire::Message { id, body, ts })
+    }
+
+    /// New unread body to notify; duplicate still acks; rejected is drop.
+    pub fn ingest_message(
+        &mut self,
+        from: &str,
+        id: String,
+        body: String,
+        ts: String,
+    ) -> IngestMessage {
+        let peer_role = match self.peers.get(from) {
+            Some(p) => p.role.clone(),
+            None => return IngestMessage::Rejected,
+        };
+        if !crate::proto::message_allowed(&self.role, &peer_role) {
+            return IngestMessage::Rejected;
+        }
+        let thread = self.messages.entry(from.to_string()).or_default();
+        if thread.iter().any(|m| m.id == id) {
+            return IngestMessage::Duplicate;
+        }
+        let body = crate::proto::truncate_inbound_body(&body);
+        let ts = if ts.is_empty() {
+            crate::proto::utc_rfc3339()
+        } else {
+            ts
+        };
+        let notify_body = body.clone();
+        crate::proto::push_thread(
+            thread,
+            ChatMessage {
+                id,
+                from: from.to_string(),
+                to: self.self_device.id.clone(),
+                body,
+                ts,
+                read: false,
+            },
+        );
+        IngestMessage::New { body: notify_body }
+    }
+
+    /// Mark the peer thread read. Returns inbound ids that were unread (for MessageAck).
+    pub fn mark_thread_read(&mut self, peer: &str) -> Vec<String> {
+        let self_id = self.self_device.id.clone();
+        let Some(thread) = self.messages.get_mut(peer) else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for m in thread.iter_mut() {
+            if !m.read {
+                if m.from != self_id {
+                    ids.push(m.id.clone());
+                }
+                m.read = true;
+            }
+        }
+        ids
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdatePushPlan {
     ApplyLocal,
     Send(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IngestMessage {
+    New { body: String },
+    Duplicate,
+    Rejected,
 }
 
 pub fn data_dir() -> anyhow::Result<PathBuf> {
@@ -1432,5 +1535,166 @@ mod tests {
         );
         assert_eq!(h.self_device.r#override.as_ref().unwrap().hash, "bbb");
         assert!(h.outbox.get("parent").unwrap().override_used.is_none());
+    }
+
+    fn child_with_parent() -> Household {
+        let mut h = Household::new(Role::Child, "c".into());
+        h.self_device.id = "child".into();
+        h.self_device.role = Role::Child;
+        let mut parent = h.self_device.clone();
+        parent.id = "parent".into();
+        parent.role = Role::Parent;
+        parent.name = "pat".into();
+        h.peers.insert("parent".into(), parent);
+        h
+    }
+
+    #[test]
+    fn send_rejects_over_280() {
+        let mut h = parent_with_child();
+        let err = h.send_message("child", "a".repeat(281)).unwrap_err();
+        assert!(err.to_string().contains("280"));
+        assert!(h.messages.get("child").is_none());
+    }
+
+    #[test]
+    fn send_rejects_child_to_child() {
+        let mut h = Household::new(Role::Child, "a".into());
+        h.self_device.id = "a".into();
+        h.self_device.role = Role::Child;
+        let mut sib = h.self_device.clone();
+        sib.id = "b".into();
+        sib.role = Role::Child;
+        h.peers.insert("b".into(), sib);
+        let err = h.send_message("b", "nope".into()).unwrap_err();
+        assert!(err.to_string().contains("parent and child"));
+        assert_eq!(
+            h.ingest_message("b", "m1".into(), "x".into(), String::new()),
+            IngestMessage::Rejected
+        );
+        assert!(h.messages.is_empty());
+    }
+
+    #[test]
+    fn send_writes_local_read_and_outbox() {
+        let mut h = parent_with_child();
+        let wire = h.send_message("child", "dinner in 10".into()).unwrap();
+        let id = match wire {
+            Wire::Message { id, body, ts } => {
+                assert_eq!(body, "dinner in 10");
+                assert!(chrono::DateTime::parse_from_rfc3339(&ts).is_ok());
+                id
+            }
+            other => panic!("expected Message, got {other:?}"),
+        };
+        let thread = h.messages.get("child").unwrap();
+        assert_eq!(thread.len(), 1);
+        assert!(thread[0].read);
+        assert_eq!(thread[0].from, "parent");
+        assert_eq!(thread[0].to, "child");
+        let ob = h.outbox.get("child").unwrap();
+        assert_eq!(ob.messages.len(), 1);
+        assert!(ob.frames().iter().any(|w| matches!(
+            w,
+            Wire::Message { id: mid, .. } if *mid == id
+        )));
+        h.outbox.get_mut("child").unwrap().on_message_ack(&id);
+        assert!(h.outbox.get("child").unwrap().messages.is_empty());
+        assert_eq!(h.unread_count(), 0);
+    }
+
+    #[test]
+    fn ingest_marks_unread_dedups_and_read_acks() {
+        let mut h = child_with_parent();
+        let ts = "2026-08-24T12:00:00.000Z".to_string();
+        assert_eq!(
+            h.ingest_message("parent", "msg-1".into(), "hi".into(), ts.clone()),
+            IngestMessage::New { body: "hi".into() }
+        );
+        assert_eq!(h.unread_count(), 1);
+        assert!(!h.messages.get("parent").unwrap()[0].read);
+        assert_eq!(
+            h.ingest_message("parent", "msg-1".into(), "hi".into(), ts),
+            IngestMessage::Duplicate
+        );
+        assert_eq!(h.unread_count(), 1);
+        let acked = h.mark_thread_read("parent");
+        assert_eq!(acked, vec!["msg-1".to_string()]);
+        assert_eq!(h.unread_count(), 0);
+        assert!(h.messages.get("parent").unwrap()[0].read);
+        assert!(h.mark_thread_read("parent").is_empty());
+    }
+
+    #[test]
+    fn thread_drops_oldest_after_50() {
+        let mut h = parent_with_child();
+        for i in 0..51 {
+            h.send_message("child", format!("m{i}")).unwrap();
+        }
+        let thread = h.messages.get("child").unwrap();
+        assert_eq!(thread.len(), 50);
+        assert_eq!(thread[0].body, "m1");
+        assert_eq!(thread[49].body, "m50");
+    }
+
+    #[test]
+    fn messages_persist_on_household_not_device() {
+        let mut h = parent_with_child();
+        h.send_message("child", "dinner in 10".into()).unwrap();
+        let dir = test_dir();
+        let path = dir.join("household.json");
+        save(&path, &h).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(v["self_device"].get("messages").is_none());
+        assert!(v["peers"]["child"].get("messages").is_none());
+        assert_eq!(v["messages"]["child"][0]["body"], "dinner in 10");
+        let loaded = load(&path).unwrap();
+        assert_eq!(loaded.messages.get("child").unwrap().len(), 1);
+        assert!(loaded.peers.get("child").unwrap().messages.is_empty());
+        let st = loaded.status(false);
+        assert_eq!(st.unread, 0);
+        let kid = st
+            .devices
+            .iter()
+            .find(|d| d.id == "child")
+            .expect("child in status");
+        assert_eq!(kid.messages[0].body, "dinner in 10");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ingest_status_unread_and_derived_slice() {
+        let mut h = child_with_parent();
+        h.ingest_message(
+            "parent",
+            "msg-9".into(),
+            "please unlock".into(),
+            String::new(),
+        );
+        let st = h.status(true);
+        assert_eq!(st.unread, 1);
+        let parent = st
+            .devices
+            .iter()
+            .find(|d| d.id == "parent")
+            .expect("parent in status");
+        assert_eq!(parent.messages[0].body, "please unlock");
+        assert!(!parent.messages[0].read);
+        assert!(st.self_device.messages.is_empty());
+    }
+
+    #[test]
+    fn inbound_strips_controls_and_caps_280() {
+        let mut h = child_with_parent();
+        let body = format!("hi\x01\n{}", "x".repeat(300));
+        match h.ingest_message("parent", "msg-long".into(), body, String::new()) {
+            IngestMessage::New { body } => {
+                assert!(!body.contains('\u{1}'));
+                assert!(body.starts_with("hi\n"));
+                assert_eq!(body.chars().count(), 280);
+            }
+            other => panic!("expected New, got {other:?}"),
+        }
     }
 }

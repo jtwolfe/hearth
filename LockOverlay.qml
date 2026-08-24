@@ -24,6 +24,7 @@ PanelWindow {
   readonly property bool showLock: overlay.statusLocked || (overlay.isChild && !!(hearth && hearth.hintLocked))
   readonly property string reasonText: overlay.self.lock_reason || (hearth && hearth.hintReason) || "Locked by parent"
   readonly property int bypassMinutes: Model.overrideMinutes(overlay.self)
+  readonly property string unreadBody: Model.latestUnreadBody(hearth ? hearth.status : null, overlay.self.id)
   readonly property var anchorWindow: overlay.anchorItem && overlay.anchorItem.QsWindow ? overlay.anchorItem.QsWindow.window : null
 
   screen: overlay.anchorWindow ? overlay.anchorWindow.screen : null
@@ -96,6 +97,17 @@ PanelWindow {
           ? Model.formatMinutes(Model.remaining(overlay.self)) + " remaining"
           : (overlay.self.wake ? "Wake " + overlay.self.wake : "Ask a parent to unlock")
         color: Qt.darker(Color.foreground, 1.55)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.bodySmall
+      }
+
+      Text {
+        visible: overlay.unreadBody.length > 0
+        width: parent.width
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
+        text: overlay.unreadBody
+        color: Color.foreground
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
       }

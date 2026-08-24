@@ -451,6 +451,65 @@ pub struct ChatMessage {
     pub read: bool,
 }
 
+pub const MAX_MESSAGE_CHARS: usize = 280;
+pub const MAX_THREAD: usize = 50;
+
+/// `msg-{unix_ms}-{rand}`.
+pub fn new_msg_id() -> String {
+    format!(
+        "msg-{}-{:04x}",
+        Utc::now().timestamp_millis(),
+        rand::random::<u16>()
+    )
+}
+
+pub fn utc_rfc3339() -> String {
+    Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+}
+
+/// Strip control chars except `\n`.
+pub fn sanitize_message_body(body: &str) -> String {
+    body.chars()
+        .filter(|c| *c == '\n' || !c.is_control())
+        .collect()
+}
+
+pub fn validate_send_body(body: &str) -> anyhow::Result<String> {
+    let cleaned = sanitize_message_body(body);
+    if cleaned.chars().count() > MAX_MESSAGE_CHARS {
+        anyhow::bail!("message longer than {MAX_MESSAGE_CHARS} characters");
+    }
+    Ok(cleaned)
+}
+
+pub fn truncate_inbound_body(body: &str) -> String {
+    let cleaned = sanitize_message_body(body);
+    if cleaned.chars().count() <= MAX_MESSAGE_CHARS {
+        cleaned
+    } else {
+        cleaned.chars().take(MAX_MESSAGE_CHARS).collect()
+    }
+}
+
+/// 1:1 parent ↔ that child. No child-to-child.
+pub fn message_allowed(self_role: &Role, peer_role: &Role) -> bool {
+    matches!(
+        (self_role, peer_role),
+        (Role::Parent, Role::Child) | (Role::Child, Role::Parent)
+    )
+}
+
+pub fn push_thread(thread: &mut Vec<ChatMessage>, msg: ChatMessage) {
+    if thread.iter().any(|m| m.id == msg.id) {
+        return;
+    }
+    thread.push(msg);
+    if thread.len() > MAX_THREAD {
+        let extra = thread.len() - MAX_THREAD;
+        thread.drain(..extra);
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
     pub id: String,
@@ -489,6 +548,9 @@ pub struct Device {
     pub lock_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub update_error: Option<String>,
+    /// Derived in `status()` from `Household.messages`. Never persist on Device.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub messages: Vec<ChatMessage>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -587,6 +649,8 @@ pub struct Status {
     pub mesh_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default)]
+    pub unread: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -728,6 +792,13 @@ pub enum Rpc {
     OverrideRedeem {
         code: String,
     },
+    MessageSend {
+        id: String,
+        body: String,
+    },
+    MessageRead {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -827,6 +898,7 @@ impl Device {
             tz: String::new(),
             lock_reason: None,
             update_error: None,
+            messages: Vec::new(),
         }
     }
 }
@@ -1097,6 +1169,7 @@ mod tests {
             tz: "America/Chicago".into(),
             lock_reason: None,
             update_error: None,
+            messages: Vec::new(),
         }
     }
 
@@ -1438,7 +1511,8 @@ mod tests {
         let mut telem = peer.telemetry();
         telem.override_hash_prefix = Some("abcd1234".into());
         let mut asks = Vec::new();
-        merge_child_telemetry(&mut peer, &mut asks, None, &telem);
+        let mut outbox = Outbox::default();
+        merge_child_telemetry(&mut peer, &mut asks, &mut outbox, &telem);
         assert!(peer.r#override.unwrap().acked);
     }
 
@@ -1482,5 +1556,87 @@ mod tests {
             },
         ));
         assert_eq!(d.r#override.unwrap().hash, "bbb");
+    }
+
+    #[test]
+    fn sanitize_strips_control_keeps_newline() {
+        assert_eq!(sanitize_message_body("hi\x00\nthere\t"), "hi\nthere");
+        let s = "é".repeat(MAX_MESSAGE_CHARS);
+        assert!(validate_send_body(&s).is_ok());
+        assert!(validate_send_body(&(s.clone() + "x")).is_err());
+        assert_eq!(
+            truncate_inbound_body(&("a".repeat(MAX_MESSAGE_CHARS + 5))).len(),
+            MAX_MESSAGE_CHARS
+        );
+    }
+
+    #[test]
+    fn message_allowed_is_parent_child_only() {
+        assert!(message_allowed(&Role::Parent, &Role::Child));
+        assert!(message_allowed(&Role::Child, &Role::Parent));
+        assert!(!message_allowed(&Role::Child, &Role::Child));
+        assert!(!message_allowed(&Role::Parent, &Role::Parent));
+    }
+
+    #[test]
+    fn push_thread_drops_oldest_and_dedups() {
+        let mut thread = Vec::new();
+        for i in 0..MAX_THREAD {
+            push_thread(
+                &mut thread,
+                ChatMessage {
+                    id: format!("m{i}"),
+                    body: format!("{i}"),
+                    ..Default::default()
+                },
+            );
+        }
+        push_thread(
+            &mut thread,
+            ChatMessage {
+                id: "m0".into(),
+                body: "dup".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(thread.len(), MAX_THREAD);
+        assert_eq!(thread[0].id, "m0");
+        push_thread(
+            &mut thread,
+            ChatMessage {
+                id: "m-new".into(),
+                body: "new".into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(thread.len(), MAX_THREAD);
+        assert_eq!(thread[0].id, "m1");
+        assert_eq!(thread.last().unwrap().id, "m-new");
+    }
+
+    #[test]
+    fn wire_message_ts_is_rfc3339() {
+        let ts = utc_rfc3339();
+        assert!(chrono::DateTime::parse_from_rfc3339(&ts).is_ok());
+        assert!(ts.ends_with('Z'));
+        let frame = encode_frame(&Wire::Message {
+            id: "msg-1".into(),
+            body: "hi".into(),
+            ts: ts.clone(),
+        })
+        .unwrap();
+        let line = &frame[..frame.len() - 1];
+        match decode_frame(line).unwrap() {
+            Some(Wire::Message {
+                id,
+                body,
+                ts: got_ts,
+            }) => {
+                assert_eq!(id, "msg-1");
+                assert_eq!(body, "hi");
+                assert_eq!(got_ts, ts);
+            }
+            other => panic!("expected Message, got {other:?}"),
+        }
     }
 }
