@@ -10,6 +10,7 @@
 #   ./install.sh --child         # child system
 #   ./install.sh --role child
 #   ./install.sh --from-source   # cargo build + plugin files from this checkout
+#   ./install.sh --uninstall     # remove plugin, user unit, and bins (keeps household state)
 #
 # Repo is private: uses `gh` (GitHub CLI) for release download. The bar plugin
 # is copied from this checkout (Omarchy never runs install hooks).
@@ -34,14 +35,16 @@ Options:
   --role parent|child
   --version vX.Y.Z   Pin a release (default: latest)
   --prefix DIR       Install prefix (default: ~/.local)
-  --skip-plugin      Do not install the bar plugin
+  --skip-plugin      Do not install (or uninstall) the bar plugin
   --from-source      Build with cargo instead of downloading a release
+  --uninstall        Remove plugin, user unit, and bins (keeps household state)
   -h, --help         This help
 EOF
 }
 
 SKIP_PLUGIN=0
 FROM_SOURCE=0
+UNINSTALL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --child) ROLE="child"; shift ;;
@@ -50,6 +53,7 @@ while [[ $# -gt 0 ]]; do
     --prefix) PREFIX="$2"; BIN_DIR="$PREFIX/bin"; shift 2 ;;
     --skip-plugin) SKIP_PLUGIN=1; shift ;;
     --from-source) FROM_SOURCE=1; shift ;;
+    --uninstall) UNINSTALL=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown arg: $1" >&2; usage; exit 2 ;;
   esac
@@ -193,6 +197,51 @@ install_plugin() {
     echo "note: enabled $PLUGIN_ID but could not pin it on the right of the bar"
   }
 }
+
+uninstall_plugin() {
+  if [[ "$SKIP_PLUGIN" -eq 1 ]]; then
+    return
+  fi
+  local dest="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
+  if command -v omarchy >/dev/null 2>&1; then
+    echo "→ removing plugin $PLUGIN_ID"
+    omarchy plugin remove "$PLUGIN_ID" --yes || true
+    omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+  fi
+  if [[ -d "$dest" ]]; then
+    echo "→ removing $dest"
+    rm -rf "$dest"
+  fi
+}
+
+uninstall_unit() {
+  local unit="$UNIT_DIR/hearthd.service"
+  if command -v systemctl >/dev/null 2>&1 && [[ -n "${XDG_RUNTIME_DIR:-}" && -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+    systemctl --user disable --now hearthd.service 2>/dev/null || true
+    systemctl --user daemon-reload || true
+  fi
+  if [[ -f "$unit" ]]; then
+    rm -f "$unit"
+    echo "→ removed $unit"
+  fi
+}
+
+uninstall_bins() {
+  rm -f "$BIN_DIR/hearth" "$BIN_DIR/hearthd"
+  echo "→ removed $BIN_DIR/hearth and $BIN_DIR/hearthd"
+}
+
+if [[ "$UNINSTALL" -eq 1 ]]; then
+  echo "Hearth uninstall  prefix=$PREFIX"
+  uninstall_plugin
+  uninstall_unit
+  uninstall_bins
+  echo
+  echo "done."
+  echo "pairing and policy left at ${XDG_DATA_HOME:-$HOME/.local/share}/hearth"
+  echo "plugin backups (if any): ${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/.${PLUGIN_ID}.bak.*"
+  exit 0
+fi
 
 echo "Hearth $VERSION  role=$ROLE  prefix=$PREFIX"
 if [[ "$FROM_SOURCE" -eq 1 ]]; then
