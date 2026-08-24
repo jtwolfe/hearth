@@ -2,6 +2,7 @@ use chrono::Datelike;
 use hearth::hypr;
 use hearth::ipc;
 use hearth::lan;
+use hearth::lock;
 use hearth::mesh::{self, MeshEvent, MeshHandle};
 use hearth::migrate;
 use hearth::pairing;
@@ -16,6 +17,7 @@ use iroh::EndpointId;
 use std::collections::BTreeSet;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::time::Instant;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -24,6 +26,7 @@ struct App {
     mesh: MeshHandle,
     last_day: u32,
     mesh_ready: bool,
+    last_overlay_hint: Instant,
 }
 
 #[tokio::main]
@@ -72,6 +75,9 @@ async fn main() -> anyhow::Result<()> {
         household,
         mesh: mesh.clone(),
         mesh_ready: false,
+        last_overlay_hint: Instant::now()
+            .checked_sub(lock::OVERLAY_HINT_EVERY)
+            .unwrap_or_else(Instant::now),
     }));
 
     let online_app = app.clone();
@@ -117,14 +123,24 @@ async fn main() -> anyhow::Result<()> {
             screen_time::rollover_if_needed(&mut app.last_day, &mut app.household);
             screen_time::tick(&mut app.household, idle, focus);
             app.household.self_device.update_available = update_available;
-            let should_lock = app.household.self_device.locked;
             persist(&app.household);
+            let hint = take_overlay_hint(app, false);
             drop(g);
-            if should_lock {
-                let _ = std::process::Command::new("loginctl")
-                    .args(["lock-session"])
-                    .status();
-            }
+            spawn_overlay_hint(hint);
+        }
+    });
+
+    // Overlay re-assert while locked. Schedule evaluate stays 60s until PR 5.
+    let overlay_app = app.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        loop {
+            interval.tick().await;
+            let hint = {
+                let mut g = overlay_app.lock().await;
+                take_overlay_hint(&mut g, false)
+            };
+            spawn_overlay_hint(hint);
         }
     });
 
@@ -253,6 +269,7 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
 
 async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     let mut outgoing: Option<(EndpointId, Wire)> = None;
+    let mut hint_overlay = false;
 
     let mut g = app.lock().await;
     let expired = expire_pairing(&mut g);
@@ -273,51 +290,27 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             Ok(())
         }
         Rpc::Lock { id } => {
-            if let Some(d) = g.household.peer_mut(&id) {
-                d.parent_lock = true;
-                d.locked = true;
-                let auth = Authority::from_device(d);
-                g.household
-                    .outbox
-                    .entry(id.clone())
-                    .or_default()
-                    .replace_authority(auth);
+            let is_self = id == g.household.self_device.id;
+            if let Some(msg) = g.household.set_parent_lock(&id, true) {
                 if let Some(to) = parse_eid(&id) {
                     if to != g.mesh.id() {
-                        outgoing = Some((
-                            to,
-                            Wire::Lock {
-                                locked: true,
-                                reason: Some("parent".into()),
-                            },
-                        ));
+                        outgoing = Some((to, msg));
                     }
                 }
             }
+            hint_overlay = is_self;
             Ok(())
         }
         Rpc::Unlock { id } => {
-            if let Some(d) = g.household.peer_mut(&id) {
-                d.parent_lock = false;
-                d.locked = false;
-                let auth = Authority::from_device(d);
-                g.household
-                    .outbox
-                    .entry(id.clone())
-                    .or_default()
-                    .replace_authority(auth);
+            let is_self = id == g.household.self_device.id;
+            if let Some(msg) = g.household.set_parent_lock(&id, false) {
                 if let Some(to) = parse_eid(&id) {
                     if to != g.mesh.id() {
-                        outgoing = Some((
-                            to,
-                            Wire::Lock {
-                                locked: false,
-                                reason: None,
-                            },
-                        ));
+                        outgoing = Some((to, msg));
                     }
                 }
             }
+            hint_overlay = is_self;
             Ok(())
         }
         Rpc::UpdatePush { .. } => {
@@ -417,7 +410,13 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     };
 
     persist(&g.household);
+    let hint = if hint_overlay {
+        take_overlay_hint(&mut g, true)
+    } else {
+        None
+    };
     drop(g);
+    spawn_overlay_hint(hint);
 
     if expired {
         let _ = mesh.set_pairing(false, None).await;
@@ -528,7 +527,8 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
             let id = from.to_string();
             let mut follow_up: Vec<(EndpointId, Wire)> = Vec::new();
             let mut refresh_peers = false;
-            let flush = {
+            let mut hint_overlay = false;
+            let (flush, hint) = {
                 let mut g = app.lock().await;
                 let local_is_parent = matches!(g.household.role, Role::Parent);
                 let flush = match msg {
@@ -566,12 +566,16 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                                     r#override,
                                 },
                             );
+                            let bit = g.household.self_device.parent_lock;
+                            lock::apply_parent_lock(&mut g.household.self_device, bit);
+                            hint_overlay = true;
                         }
                         false
                     }
                     Wire::Policy { revision, schedule } => {
                         if !local_is_parent {
                             apply_inbound_policy(&mut g.household.self_device, revision, schedule);
+                            hint_overlay = true;
                         }
                         false
                     }
@@ -589,6 +593,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                             ) {
                                 follow_up.push((from, Wire::GrantAck { ask_id }));
                             }
+                            hint_overlay = true;
                         }
                         false
                     }
@@ -609,6 +614,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     Wire::Lock { locked, .. } => {
                         if !local_is_parent {
                             g.household.apply_inbound_lock(locked);
+                            hint_overlay = true;
                         }
                         false
                     }
@@ -717,8 +723,14 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     }
                 };
                 persist(&g.household);
-                flush
+                let hint = if hint_overlay {
+                    take_overlay_hint(&mut g, true)
+                } else {
+                    None
+                };
+                (flush, hint)
             };
+            spawn_overlay_hint(hint);
             if flush {
                 flush_outbox(app, &id).await;
             }
@@ -1019,6 +1031,34 @@ async fn pairing_maintenance_loop(app: Arc<Mutex<App>>) {
             let _ = lan::send_offer(sock, *port, &offer).await;
         }
     }
+}
+
+fn take_overlay_hint(g: &mut App, force: bool) -> Option<(bool, String)> {
+    if !matches!(g.household.role, Role::Child) {
+        return None;
+    }
+    let locked = g.household.self_device.locked;
+    if !lock::should_reassert_hint(g.last_overlay_hint.elapsed(), locked, force) {
+        return None;
+    }
+    g.last_overlay_hint = Instant::now();
+    Some((
+        locked,
+        g.household
+            .self_device
+            .lock_reason
+            .clone()
+            .unwrap_or_default(),
+    ))
+}
+
+fn spawn_overlay_hint(hint: Option<(bool, String)>) {
+    let Some((locked, reason)) = hint else {
+        return;
+    };
+    tokio::task::spawn_blocking(move || {
+        let _ = lock::apply_overlay_hint(locked, &reason);
+    });
 }
 
 fn parse_role() -> Role {

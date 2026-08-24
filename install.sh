@@ -167,7 +167,7 @@ install_plugin() {
   echo "→ installing plugin $PLUGIN_ID into $dest"
   # Copy only the Omarchy plugin contract (not daemon/ or .git).
   local f
-  for f in manifest.json Panel.qml HearthIcon.qml Model.js Service.qml; do
+  for f in manifest.json Panel.qml HearthIcon.qml Model.js Service.qml LockOverlay.qml; do
     if [[ ! -f "$HERE/$f" ]]; then
       echo "missing plugin file: $HERE/$f" >&2
       exit 1

@@ -19,12 +19,15 @@ QtObject {
   property string lastError: ""
   property int statusEpoch: 0
   property int inflightPollEpoch: 0
+  property bool hintLocked: false
+  property string hintReason: ""
   readonly property bool alert: Model.hasAlert(status)
+  readonly property bool selfLocked: !!(status.self && status.self.locked === true)
 
   function refresh() {
     if (root.busy) return
+    if (statusProcess.running) return
     inflightPollEpoch = statusEpoch
-    statusProcess.running = false
     statusProcess.running = true
   }
 
@@ -32,10 +35,35 @@ QtObject {
     if (!text || !String(text).trim()) return false
     const parsed = Model.parseStatus(text)
     if (!parsed || parsed.ok === false || !parsed.self) return false
+    root.hintLocked = false
+    root.hintReason = ""
     root.status = parsed
     root.installed = true
     root.lastError = parsed.error || ""
     return true
+  }
+
+  function applyLockPayload(payloadJson) {
+    try {
+      const p = JSON.parse(payloadJson)
+      root.hintLocked = p.locked === true
+      root.hintReason = p.reason || ""
+      if (!root.hintLocked) root.hintReason = ""
+    } catch (e) {
+      root.hintLocked = false
+      root.hintReason = ""
+    }
+  }
+
+  function failOpenOverlay() {
+    root.hintLocked = false
+    root.hintReason = ""
+    const self = (root.status && root.status.self) || {}
+    if (self.locked === true) {
+      const next = Object.assign({}, root.status)
+      next.self = Object.assign({}, self, { locked: false })
+      root.status = next
+    }
   }
 
   function run(args) {
@@ -58,7 +86,7 @@ QtObject {
   function setBedtime(id, bedtime) { run(["policy", "set", id, "--bedtime", bedtime]) }
 
   property Timer poll: Timer {
-    interval: 2000
+    interval: root.selfLocked || root.hintLocked ? 500 : 2000
     running: true
     repeat: true
     onTriggered: root.refresh()
@@ -71,9 +99,20 @@ QtObject {
       onStreamFinished: {
         if (root.busy) return
         if (inflightPollEpoch !== statusEpoch) return
+        if (!text || !String(text).trim()) {
+          root.failOpenOverlay()
+          return
+        }
         const parsed = Model.parseStatus(text)
+        if (!parsed || !parsed.self || parsed.ok === false) {
+          root.failOpenOverlay()
+          if (parsed && parsed.error) root.lastError = parsed.error
+          return
+        }
+        root.hintLocked = false
+        root.hintReason = ""
         root.status = parsed
-        root.installed = parsed.ok !== false || parsed.self !== undefined
+        root.installed = true
         root.lastError = parsed.error || ""
       }
     }
