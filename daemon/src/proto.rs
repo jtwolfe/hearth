@@ -1,3 +1,4 @@
+use chrono::{Datelike, NaiveDate, Weekday};
 use serde::{Deserialize, Serialize};
 
 pub const ALPN: &[u8] = b"hearth/1";
@@ -62,27 +63,47 @@ impl DayPlan {
             cap_minutes: limit_minutes,
         }
     }
+
+    /// Child default: 07:00–20:30 window, bedtime 20:30, wake 07:00, cap 120.
+    pub fn default_child() -> Self {
+        Self {
+            windows: vec![TimeWindow {
+                start: "07:00".into(),
+                end: "20:30".into(),
+            }],
+            bedtime: "20:30".into(),
+            wake: "07:00".into(),
+            cap_minutes: 120,
+        }
+    }
+
+    /// Parent: no cap, no bedtime, no windows.
+    pub fn default_parent() -> Self {
+        Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Weekdays {
-    #[serde(default)]
+    #[serde(default = "DayPlan::default_child")]
     pub mon: DayPlan,
-    #[serde(default)]
+    #[serde(default = "DayPlan::default_child")]
     pub tue: DayPlan,
-    #[serde(default)]
+    #[serde(default = "DayPlan::default_child")]
     pub wed: DayPlan,
-    #[serde(default)]
+    #[serde(default = "DayPlan::default_child")]
     pub thu: DayPlan,
-    #[serde(default)]
+    #[serde(default = "DayPlan::default_child")]
     pub fri: DayPlan,
-    #[serde(default)]
+    #[serde(default = "DayPlan::default_child")]
     pub sat: DayPlan,
-    #[serde(default)]
+    #[serde(default = "DayPlan::default_child")]
     pub sun: DayPlan,
 }
 
 impl Weekdays {
+    pub const KEYS: [&'static str; 7] = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
+
     pub fn all(plan: DayPlan) -> Self {
         Self {
             mon: plan.clone(),
@@ -100,6 +121,64 @@ impl Weekdays {
             &self.mon, &self.tue, &self.wed, &self.thu, &self.fri, &self.sat, &self.sun,
         ]
     }
+
+    pub fn days_mut(&mut self) -> [&mut DayPlan; 7] {
+        [
+            &mut self.mon,
+            &mut self.tue,
+            &mut self.wed,
+            &mut self.thu,
+            &mut self.fri,
+            &mut self.sat,
+            &mut self.sun,
+        ]
+    }
+
+    pub fn for_weekday(&self, wd: Weekday) -> &DayPlan {
+        match wd {
+            Weekday::Mon => &self.mon,
+            Weekday::Tue => &self.tue,
+            Weekday::Wed => &self.wed,
+            Weekday::Thu => &self.thu,
+            Weekday::Fri => &self.fri,
+            Weekday::Sat => &self.sat,
+            Weekday::Sun => &self.sun,
+        }
+    }
+
+    pub fn get(&self, day: &str) -> Option<&DayPlan> {
+        match day {
+            "mon" => Some(&self.mon),
+            "tue" => Some(&self.tue),
+            "wed" => Some(&self.wed),
+            "thu" => Some(&self.thu),
+            "fri" => Some(&self.fri),
+            "sat" => Some(&self.sat),
+            "sun" => Some(&self.sun),
+            _ => None,
+        }
+    }
+
+    pub fn get_mut(&mut self, day: &str) -> Option<&mut DayPlan> {
+        match day {
+            "mon" => Some(&mut self.mon),
+            "tue" => Some(&mut self.tue),
+            "wed" => Some(&mut self.wed),
+            "thu" => Some(&mut self.thu),
+            "fri" => Some(&mut self.fri),
+            "sat" => Some(&mut self.sat),
+            "sun" => Some(&mut self.sun),
+            _ => None,
+        }
+    }
+
+    pub fn for_date_key(&self, date_key: &str) -> &DayPlan {
+        let date = date_key.split('|').next().unwrap_or(date_key);
+        if let Ok(d) = NaiveDate::parse_from_str(date, "%Y-%m-%d") {
+            return self.for_weekday(d.weekday());
+        }
+        &self.mon
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -115,6 +194,27 @@ impl Schedule {
         Self {
             timezone: "Local".into(),
             weekdays: Weekdays::all(DayPlan::from_v1(limit_minutes, bedtime, wake)),
+        }
+    }
+
+    pub fn default_child() -> Self {
+        Self {
+            timezone: "Local".into(),
+            weekdays: Weekdays::all(DayPlan::default_child()),
+        }
+    }
+
+    pub fn default_parent() -> Self {
+        Self {
+            timezone: "Local".into(),
+            weekdays: Weekdays::all(DayPlan::default_parent()),
+        }
+    }
+
+    pub fn for_role(role: &Role) -> Self {
+        match role {
+            Role::Child => Self::default_child(),
+            Role::Parent => Self::default_parent(),
         }
     }
 }
@@ -447,6 +547,7 @@ pub enum Wire {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum Rpc {
     Status,
     PairCreate,
@@ -478,6 +579,14 @@ pub enum Rpc {
         id: String,
         limit: Option<u32>,
         bedtime: Option<String>,
+        #[serde(default)]
+        wake: Option<String>,
+        #[serde(default)]
+        schedule: Option<Schedule>,
+        #[serde(default)]
+        windows: Option<Vec<TimeWindow>>,
+        #[serde(default)]
+        day: Option<String>,
     },
 }
 
@@ -555,14 +664,8 @@ impl Device {
     }
 
     pub fn for_peer(id: String, name: String, hostname: String, role: Role) -> Self {
-        let is_child = matches!(role, Role::Child);
-        let limit_minutes = if is_child { 120 } else { 0 };
-        let bedtime = if is_child {
-            "20:30".into()
-        } else {
-            String::new()
-        };
-        let wake = String::from("07:00");
+        let schedule = Schedule::for_role(&role);
+        let plan = schedule.weekdays.mon.clone();
         Self {
             id: id.clone(),
             name,
@@ -574,15 +677,15 @@ impl Device {
             app_class: None,
             app_title: None,
             minutes_today: 0,
-            limit_minutes,
+            limit_minutes: plan.cap_minutes,
             extra_minutes: 0,
-            bedtime: bedtime.clone(),
-            wake: wake.clone(),
+            bedtime: plan.bedtime.clone(),
+            wake: plan.wake.clone(),
             update_available: false,
             locked: false,
             endpoint_id: id,
             path: PathKind::Lan,
-            schedule: Schedule::from_v1(limit_minutes, &bedtime, &wake),
+            schedule,
             schedule_revision: 0,
             parent_lock: false,
             r#override: None,
@@ -614,7 +717,6 @@ pub fn apply_authority(device: &mut Device, auth: &Authority) {
         denormalize_plan(device);
     }
     device.parent_lock = auth.parent_lock;
-    device.locked = auth.parent_lock;
     device.r#override = auth.r#override.clone();
     let _ = apply_extra_for_date(device, &auth.date_key, auth.extra_minutes);
 }
@@ -628,7 +730,11 @@ pub fn apply_inbound_policy(device: &mut Device, revision: u64, schedule: Schedu
 }
 
 fn denormalize_plan(device: &mut Device) {
-    let plan = device.schedule.weekdays.mon.clone();
+    let plan = device
+        .schedule
+        .weekdays
+        .for_date_key(&device.date_key)
+        .clone();
     device.limit_minutes = plan.cap_minutes;
     device.bedtime = plan.bedtime;
     device.wake = plan.wake;

@@ -28,14 +28,8 @@ pub struct Household {
 impl Household {
     pub fn new(role: Role, name: String) -> Self {
         let hostname = hostname();
-        let is_child = matches!(role, Role::Child);
-        let limit_minutes = if is_child { 120 } else { 0 };
-        let bedtime = if is_child {
-            "20:30".into()
-        } else {
-            String::new()
-        };
-        let wake = String::from("07:00");
+        let schedule = Schedule::for_role(&role);
+        let plan = schedule.weekdays.mon.clone();
         let self_device = Device {
             id: hostname.clone(),
             name,
@@ -47,15 +41,15 @@ impl Household {
             app_class: None,
             app_title: None,
             minutes_today: 0,
-            limit_minutes,
+            limit_minutes: plan.cap_minutes,
             extra_minutes: 0,
-            bedtime: bedtime.clone(),
-            wake: wake.clone(),
+            bedtime: plan.bedtime.clone(),
+            wake: plan.wake.clone(),
             update_available: false,
             locked: false,
             endpoint_id: String::new(),
             path: PathKind::Lan,
-            schedule: Schedule::from_v1(limit_minutes, &bedtime, &wake),
+            schedule,
             schedule_revision: 0,
             parent_lock: false,
             r#override: None,
@@ -78,8 +72,13 @@ impl Household {
     }
 
     pub fn status(&self, mesh_ready: bool) -> Status {
+        let mut self_device = self.self_device.clone();
+        crate::policy::denormalize_today(&mut self_device);
         let mut devices: Vec<Device> = self.peers.values().cloned().collect();
-        devices.insert(0, self.self_device.clone());
+        for d in &mut devices {
+            crate::policy::denormalize_today(d);
+        }
+        devices.insert(0, self_device.clone());
         let pairing = self.pairing.clone().and_then(|p| {
             if crate::pairing::is_expired(&p) {
                 None
@@ -90,7 +89,7 @@ impl Household {
         Status {
             ok: true,
             role: self.role.clone(),
-            self_device: self.self_device.clone(),
+            self_device,
             devices,
             pairing,
             asks: self.asks.clone(),

@@ -91,6 +91,7 @@ QtObject {
   function askMore(minutes) { run(["ask", "--minutes", String(minutes)]) }
   function setLimit(id, minutes) { run(["policy", "set", id, "--limit", String(minutes)]) }
   function setBedtime(id, bedtime) { run(["policy", "set", id, "--bedtime", bedtime]) }
+  function setSchedule(id, json) { run(["policy", "set", id, "--json", json]) }
 
   property Timer poll: Timer {
     interval: root.selfLocked || root.hintLocked ? 500 : 2000

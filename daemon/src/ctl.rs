@@ -1,7 +1,8 @@
 use clap::{Parser, Subcommand};
 use hearth::ipc;
 use hearth::pairing;
-use hearth::proto::Rpc;
+use hearth::policy;
+use hearth::proto::{Rpc, Schedule};
 
 #[derive(Parser)]
 #[command(name = "hearth", about = "Control Hearth, the Omarchy household mesh")]
@@ -70,12 +71,22 @@ enum PolicyCmd {
         limit: Option<u32>,
         #[arg(long)]
         bedtime: Option<String>,
+        #[arg(long)]
+        wake: Option<String>,
+        #[arg(long, value_name = "HH:MM-HH:MM")]
+        window: Vec<String>,
+        #[arg(long, value_name = "DAY")]
+        day: Option<String>,
+        /// Full Schedule JSON. When set, shortcuts are ignored.
+        /// `--json '{...}'` is remapped to this (global `--json` stays output).
+        #[arg(long, value_name = "SCHEDULE")]
+        schedule: Option<String>,
     },
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let cli = Cli::parse();
+    let cli = Cli::parse_from(argv_for_clap());
     let pair_join_ticket = matches!(
         &cli.command,
         Commands::Pair {
@@ -111,7 +122,38 @@ async fn main() -> anyhow::Result<()> {
         },
         Commands::Ask { minutes } => Rpc::Ask { minutes },
         Commands::Policy { action } => match action {
-            PolicyCmd::Set { id, limit, bedtime } => Rpc::PolicySet { id, limit, bedtime },
+            PolicyCmd::Set {
+                id,
+                limit,
+                bedtime,
+                wake,
+                window,
+                day,
+                schedule,
+            } => {
+                let schedule = match schedule {
+                    Some(raw) => Some(parse_schedule_json(&raw)?),
+                    None => None,
+                };
+                let windows = if window.is_empty() {
+                    None
+                } else {
+                    let mut parsed = Vec::with_capacity(window.len());
+                    for w in window {
+                        parsed.push(policy::parse_window(&w)?);
+                    }
+                    Some(parsed)
+                };
+                Rpc::PolicySet {
+                    id,
+                    limit,
+                    bedtime,
+                    wake,
+                    schedule,
+                    windows,
+                    day,
+                }
+            }
         },
     };
 
@@ -140,4 +182,30 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn parse_schedule_json(raw: &str) -> anyhow::Result<Schedule> {
+    serde_json::from_str(raw).map_err(|e| anyhow::anyhow!("invalid schedule JSON: {e}"))
+}
+
+/// Global `--json` is a bool output flag. `policy set --json '{...}'` is a
+/// Schedule payload — rewrite that form to `--schedule` before clap.
+fn argv_for_clap() -> Vec<String> {
+    let args: Vec<String> = std::env::args().collect();
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--json" && i + 1 < args.len() {
+            let next = args[i + 1].trim_start();
+            if next.starts_with('{') || next.starts_with('[') {
+                out.push("--schedule".into());
+                out.push(args[i + 1].clone());
+                i += 2;
+                continue;
+            }
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
 }

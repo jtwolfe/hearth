@@ -5,7 +5,7 @@ pub mod lock;
 pub mod mesh;
 pub mod migrate;
 pub mod pairing;
+pub mod policy;
 pub mod proto;
-pub mod screen_time;
 pub mod store;
 pub mod updates;

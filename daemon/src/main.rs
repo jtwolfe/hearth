@@ -1,4 +1,3 @@
-use chrono::Datelike;
 use hearth::hypr;
 use hearth::ipc;
 use hearth::lan;
@@ -6,11 +5,11 @@ use hearth::lock;
 use hearth::mesh::{self, MeshEvent, MeshHandle};
 use hearth::migrate;
 use hearth::pairing;
+use hearth::policy;
 use hearth::proto::{
     apply_authority, apply_inbound_policy, merge_child_telemetry, Authority, PathKind, Role, Rpc,
     RpcReply, Status, TimeAsk, Wire, SCHEMA_V2,
 };
-use hearth::screen_time;
 use hearth::store::{self, Household, UpdatePushPlan};
 use hearth::updates;
 use iroh::EndpointId;
@@ -24,13 +23,13 @@ use tracing::{info, warn};
 struct App {
     household: Household,
     mesh: MeshHandle,
-    last_day: u32,
     mesh_ready: bool,
     last_overlay_hint: Instant,
     overlay_hint_gen: u64,
     overlay_hints: lock::OverlayHintTx,
     update_in_flight: bool,
     update_check_epoch: u64,
+    used_secs: u32,
 }
 
 #[tokio::main]
@@ -75,7 +74,6 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let app = Arc::new(Mutex::new(App {
-        last_day: chrono::Local::now().ordinal(),
         household,
         mesh: mesh.clone(),
         mesh_ready: false,
@@ -86,6 +84,7 @@ async fn main() -> anyhow::Result<()> {
         overlay_hints: lock::OverlayHintTx::start(),
         update_in_flight: false,
         update_check_epoch: 0,
+        used_secs: 0,
     }));
 
     let online_app = app.clone();
@@ -102,38 +101,47 @@ async fn main() -> anyhow::Result<()> {
     });
 
     let listener = ipc::bind().await?;
-    let tick_app = app.clone();
-    tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
-        loop {
-            interval.tick().await;
-            // Hyprland IPC must not hold the household lock.
-            let focus = tokio::task::spawn_blocking(hypr::active_window)
-                .await
-                .ok()
-                .and_then(Result::ok);
-            let idle = tokio::task::spawn_blocking(hypr::is_idle)
-                .await
-                .ok()
-                .unwrap_or(false);
 
-            let mut g = tick_app.lock().await;
-            let app = &mut *g;
-            screen_time::rollover_if_needed(&mut app.last_day, &mut app.household);
-            screen_time::tick(&mut app.household, idle, focus);
-            persist(&app.household);
-            take_overlay_hint(app, false);
-        }
-    });
-
-    // Overlay re-assert while locked. Schedule evaluate stays 60s until PR 5.
+    // 1s enforce: schedule evaluate, minute accumulator, overlay re-assert.
     let overlay_app = app.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             interval.tick().await;
+            let (is_child, need_hypr) = {
+                let g = overlay_app.lock().await;
+                let child = matches!(g.household.role, Role::Child);
+                (child, child)
+            };
+            let (focus, idle) = if need_hypr {
+                let focus = tokio::task::spawn_blocking(hypr::active_window)
+                    .await
+                    .ok()
+                    .and_then(Result::ok);
+                let idle = tokio::task::spawn_blocking(hypr::is_idle)
+                    .await
+                    .ok()
+                    .unwrap_or(false);
+                (focus, idle)
+            } else {
+                (None, false)
+            };
             let mut g = overlay_app.lock().await;
-            take_overlay_hint(&mut g, false);
+            if is_child {
+                let was_locked = g.household.self_device.locked;
+                let changed = policy::evaluate(&mut g.household);
+                let mut used = g.used_secs;
+                let counted = policy::account_second(&mut g.household, idle, &mut used);
+                g.used_secs = used;
+                apply_presence(&mut g.household, idle, focus);
+                if changed || counted {
+                    persist(&g.household);
+                }
+                let force = was_locked != g.household.self_device.locked;
+                take_overlay_hint(&mut g, force);
+            } else {
+                take_overlay_hint(&mut g, false);
+            }
         }
     });
 
@@ -325,6 +333,9 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                     }
                 }
             }
+            if is_self {
+                policy::evaluate(&mut g.household);
+            }
             hint_overlay = is_self;
             Ok(())
         }
@@ -336,6 +347,9 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                         outgoing = Some((to, msg));
                     }
                 }
+            }
+            if is_self {
+                policy::evaluate(&mut g.household);
             }
             hint_overlay = is_self;
             Ok(())
@@ -379,53 +393,58 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             }
             Ok(())
         }
-        Rpc::PolicySet { id, limit, bedtime } => {
-            if let Some(d) = g.household.peer_mut(&id) {
-                if let Some(n) = limit {
-                    d.limit_minutes = n;
-                    for day in [
-                        &mut d.schedule.weekdays.mon,
-                        &mut d.schedule.weekdays.tue,
-                        &mut d.schedule.weekdays.wed,
-                        &mut d.schedule.weekdays.thu,
-                        &mut d.schedule.weekdays.fri,
-                        &mut d.schedule.weekdays.sat,
-                        &mut d.schedule.weekdays.sun,
-                    ] {
-                        day.cap_minutes = n;
+        Rpc::PolicySet {
+            id,
+            limit,
+            bedtime,
+            wake,
+            schedule,
+            windows,
+            day,
+        } => {
+            let is_self = id == g.household.self_device.id;
+            let outcome = if let Some(d) = g.household.peer_mut(&id) {
+                match policy::apply_policy_set(
+                    d,
+                    policy::PolicyPatch {
+                        schedule,
+                        limit,
+                        bedtime,
+                        wake,
+                        windows,
+                        day,
+                    },
+                    policy::now_millis(),
+                ) {
+                    Ok(revision) => {
+                        info!(revision, "policy");
+                        Ok(Authority::from_device(d))
                     }
+                    Err(e) => Err(e),
                 }
-                if let Some(b) = bedtime {
-                    d.bedtime = b.clone();
-                    for day in [
-                        &mut d.schedule.weekdays.mon,
-                        &mut d.schedule.weekdays.tue,
-                        &mut d.schedule.weekdays.wed,
-                        &mut d.schedule.weekdays.thu,
-                        &mut d.schedule.weekdays.fri,
-                        &mut d.schedule.weekdays.sat,
-                        &mut d.schedule.weekdays.sun,
-                    ] {
-                        day.bedtime = b.clone();
+            } else {
+                Err(anyhow::anyhow!("unknown device"))
+            };
+            match outcome {
+                Ok(auth) => {
+                    g.household
+                        .outbox
+                        .entry(id.clone())
+                        .or_default()
+                        .replace_authority(auth.clone());
+                    if let Some(to) = parse_eid(&id) {
+                        if to != g.mesh.id() {
+                            outgoing = Some((to, auth.into()));
+                        }
                     }
-                }
-                d.schedule_revision = d
-                    .schedule_revision
-                    .saturating_add(1)
-                    .max(chrono::Utc::now().timestamp_millis() as u64);
-                let auth = Authority::from_device(d);
-                g.household
-                    .outbox
-                    .entry(id.clone())
-                    .or_default()
-                    .replace_authority(auth.clone());
-                if let Some(to) = parse_eid(&id) {
-                    if to != g.mesh.id() {
-                        outgoing = Some((to, auth.into()));
+                    if is_self {
+                        policy::evaluate(&mut g.household);
+                        hint_overlay = true;
                     }
+                    Ok(())
                 }
+                Err(e) => Err(e),
             }
-            Ok(())
         }
     };
 
@@ -584,8 +603,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                                     r#override,
                                 },
                             );
-                            let bit = g.household.self_device.parent_lock;
-                            lock::apply_parent_lock(&mut g.household.self_device, bit);
+                            policy::evaluate(&mut g.household);
                             hint_overlay = true;
                         }
                         false
@@ -593,6 +611,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     Wire::Policy { revision, schedule } => {
                         if !local_is_parent {
                             apply_inbound_policy(&mut g.household.self_device, revision, schedule);
+                            policy::evaluate(&mut g.household);
                             hint_overlay = true;
                         }
                         false
@@ -611,6 +630,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                             ) {
                                 follow_up.push((from, Wire::GrantAck { ask_id }));
                             }
+                            policy::evaluate(&mut g.household);
                             hint_overlay = true;
                         }
                         false
@@ -632,6 +652,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     Wire::Lock { locked, .. } => {
                         if !local_is_parent {
                             g.household.apply_inbound_lock(locked);
+                            policy::evaluate(&mut g.household);
                             hint_overlay = true;
                         }
                         false
@@ -1170,6 +1191,25 @@ async fn pairing_maintenance_loop(app: Arc<Mutex<App>>) {
         if let (Some((sock, port)), Some(offer)) = (sock.as_ref(), offer) {
             let _ = lan::send_offer(sock, *port, &offer).await;
         }
+    }
+}
+
+fn apply_presence(h: &mut Household, idle: bool, focus: Option<hypr::Focus>) {
+    if !matches!(h.role, Role::Child) {
+        return;
+    }
+    let d = &mut h.self_device;
+    if d.locked {
+        d.app_class = None;
+        d.app_title = None;
+        return;
+    }
+    if idle {
+        return;
+    }
+    if let Some(focus) = focus {
+        d.app_class = focus.class;
+        d.app_title = focus.title;
     }
 }
 
