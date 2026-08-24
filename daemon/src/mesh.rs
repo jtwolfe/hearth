@@ -13,26 +13,34 @@ pub struct Mesh {
 
 /// Load `endpoint.key` or mint one and persist it (0o600) before the first bind.
 pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
-    if path.exists() {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut perms = std::fs::metadata(path)?.permissions();
-            if perms.mode() & 0o777 != 0o600 {
-                perms.set_mode(0o600);
-                std::fs::set_permissions(path, perms)?;
+    match read_key(path) {
+        Ok(secret) => {
+            store::set_mode_600(path).context("chmod endpoint.key")?;
+            Ok(secret)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let secret = SecretKey::generate();
+            match store::write_bytes_600_exclusive(path, &secret.to_bytes()) {
+                Ok(()) => Ok(secret),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    read_key(path).context("read endpoint.key")
+                }
+                Err(e) => Err(e).context("persist endpoint.key"),
             }
         }
-        let bytes = std::fs::read(path).context("read endpoint.key")?;
-        let arr: [u8; 32] = bytes
-            .as_slice()
-            .try_into()
-            .map_err(|_| anyhow::anyhow!("endpoint.key must be 32 bytes"))?;
-        return Ok(SecretKey::from_bytes(&arr));
+        Err(e) => Err(e).context("read endpoint.key"),
     }
-    let secret = SecretKey::generate();
-    store::write_bytes_600(path, &secret.to_bytes()).context("persist endpoint.key")?;
-    Ok(secret)
+}
+
+fn read_key(path: &Path) -> std::io::Result<SecretKey> {
+    let bytes = std::fs::read(path)?;
+    let arr: [u8; 32] = bytes.as_slice().try_into().map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "endpoint.key must be 32 bytes",
+        )
+    })?;
+    Ok(SecretKey::from_bytes(&arr))
 }
 
 impl Mesh {
@@ -105,6 +113,20 @@ mod tests {
         load_or_create_key(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exclusive_create_does_not_replace_winner() {
+        let dir = store::test_dir();
+        let path = dir.join("endpoint.key");
+        let first = load_or_create_key(&path).unwrap();
+        let other = [9u8; 32];
+        let err = store::write_bytes_600_exclusive(&path, &other).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        let second = load_or_create_key(&path).unwrap();
+        assert_eq!(first.to_bytes(), second.to_bytes());
+        assert_ne!(second.to_bytes(), other);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

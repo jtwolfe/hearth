@@ -124,7 +124,8 @@ pub fn backup_v1_once(path: &Path) -> anyhow::Result<()> {
     if bak.exists() {
         return Ok(());
     }
-    std::fs::copy(path, bak).context("backup household.json.bak-v1")?;
+    std::fs::copy(path, &bak).context("backup household.json.bak-v1")?;
+    set_mode_600(&bak).context("chmod household.json.bak-v1")?;
     Ok(())
 }
 
@@ -163,7 +164,52 @@ pub(crate) fn write_bytes_600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn set_mode_600(path: &Path) -> anyhow::Result<()> {
+/// Persist `bytes` only if `path` does not already exist (`create_new` / O_EXCL).
+pub(crate) fn write_bytes_600_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let written = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        set_mode_600(&tmp)
+    })();
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let claimed = {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(path)
+    };
+    if let Err(e) = claimed {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path)?;
+    set_mode_600(path)?;
+    Ok(())
+}
+
+pub(crate) fn set_mode_600(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -214,6 +260,22 @@ mod tests {
         save(&path, &h).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn bak_v1_created_0o600() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = test_dir();
+        let path = dir.join("household.json");
+        std::fs::write(&path, b"{\"role\":\"parent\"}").unwrap();
+        backup_v1_once(&path).unwrap();
+        let bak = dir.join("household.json.bak-v1");
+        let mode = std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let again = backup_v1_once(&path);
+        assert!(again.is_ok());
         let _ = std::fs::remove_dir_all(dir);
     }
 }
