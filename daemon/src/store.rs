@@ -164,14 +164,26 @@ pub(crate) fn write_bytes_600(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Persist `bytes` only if `path` does not already exist (`create_new` / O_EXCL).
+fn exclusive_tmp_path(path: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "key".into());
+    path.with_file_name(format!("{}.{}.{}.tmp", name, std::process::id(), seq))
+}
+
+/// Persist `bytes` only if `path` does not already exist.
+///
+/// Dest is never created empty: a unique tmp is filled, then hard-linked into
+/// place. Crash before the link leaves dest missing so the next start may mint.
 pub(crate) fn write_bytes_600_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let mut tmp = path.as_os_str().to_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
+    let tmp = exclusive_tmp_path(path);
     let written = (|| -> std::io::Result<()> {
         let mut opts = OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -190,23 +202,17 @@ pub(crate) fn write_bytes_600_exclusive(path: &Path, bytes: &[u8]) -> std::io::R
         return Err(e);
     }
 
-    let claimed = {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+    match std::fs::hard_link(&tmp, path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            set_mode_600(path)?;
+            Ok(())
         }
-        opts.open(path)
-    };
-    if let Err(e) = claimed {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
     }
-    std::fs::rename(&tmp, path)?;
-    set_mode_600(path)?;
-    Ok(())
 }
 
 pub(crate) fn set_mode_600(path: &Path) -> std::io::Result<()> {
@@ -260,6 +266,29 @@ mod tests {
         save(&path, &h).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exclusive_dest_is_32_bytes_and_cleans_tmp() {
+        let dir = test_dir();
+        let path = dir.join("endpoint.key");
+        write_bytes_600_exclusive(&path, &[7u8; 32]).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+        assert_eq!(std::fs::read(&path).unwrap(), [7u8; 32]);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            leftovers.len(),
+            1,
+            "unique tmp must not remain: {leftovers:?}"
+        );
+        assert_eq!(leftovers[0], "endpoint.key");
+        let err = write_bytes_600_exclusive(&path, &[9u8; 32]).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), [7u8; 32]);
         let _ = std::fs::remove_dir_all(dir);
     }
 

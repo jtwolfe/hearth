@@ -127,6 +127,20 @@ mod tests {
         let second = load_or_create_key(&path).unwrap();
         assert_eq!(first.to_bytes(), second.to_bytes());
         assert_ne!(second.to_bytes(), other);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn crash_before_dest_exists_may_mint() {
+        let dir = store::test_dir();
+        let path = dir.join("endpoint.key");
+        // Leftover unique tmp, dest never linked — next start must still mint.
+        std::fs::write(dir.join("endpoint.key.1.0.tmp"), [1u8; 32]).unwrap();
+        assert!(!path.exists());
+        let key = load_or_create_key(&path).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), key.to_bytes());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 32);
         let _ = std::fs::remove_dir_all(dir);
     }
 }
