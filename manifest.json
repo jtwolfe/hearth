@@ -5,7 +5,7 @@
   "version": "0.2.0",
   "author": "Jim Wolfe",
   "license": "MIT",
-  "description": "Household mesh: pair kids' systems over Iroh, track screen time, and push Omarchy updates from the bar.",
+  "description": "Household mesh: pair kids' systems over Iroh, screen time, lock overlay, messages, and push Omarchy updates from the bar.",
   "kinds": [
     "bar-widget"
   ],

@@ -130,6 +130,7 @@ Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=hearth=info
 Environment=HEARTH_ROLE=${ROLE}
+# omarchy-update-available / omarchy-update / omarchy-notification-send
 Environment=PATH=${BIN_DIR}:/usr/share/omarchy/bin:/usr/bin:/usr/local/bin
 
 [Install]

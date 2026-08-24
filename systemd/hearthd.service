@@ -8,6 +8,7 @@ Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=hearth=info
 # Kid machines: Environment=HEARTH_ROLE=child
+# omarchy-update-available / omarchy-update / omarchy-notification-send
 Environment=PATH=%h/.local/bin:/usr/share/omarchy/bin:/usr/bin:/usr/local/bin
 
 [Install]

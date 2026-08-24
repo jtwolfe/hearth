@@ -11,7 +11,7 @@ use hearth::proto::{
     RpcReply, Status, TimeAsk, Wire, SCHEMA_V2,
 };
 use hearth::screen_time;
-use hearth::store::{self, Household};
+use hearth::store::{self, Household, UpdatePushPlan};
 use hearth::updates;
 use iroh::EndpointId;
 use std::collections::BTreeSet;
@@ -29,6 +29,7 @@ struct App {
     last_overlay_hint: Instant,
     overlay_hint_gen: u64,
     overlay_hints: lock::OverlayHintTx,
+    update_in_flight: bool,
 }
 
 #[tokio::main]
@@ -82,6 +83,7 @@ async fn main() -> anyhow::Result<()> {
             .unwrap_or_else(Instant::now),
         overlay_hint_gen: 0,
         overlay_hints: lock::OverlayHintTx::start(),
+        update_in_flight: false,
     }));
 
     let online_app = app.clone();
@@ -103,16 +105,7 @@ async fn main() -> anyhow::Result<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             interval.tick().await;
-            // Blocking subprocesses and Hyprland IPC must not hold the household
-            // lock — a stuck `omarchy-update` used to freeze every `hearth status`.
-            let update_available = tokio::time::timeout(
-                std::time::Duration::from_secs(20),
-                tokio::task::spawn_blocking(updates::update_available),
-            )
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false);
+            // Hyprland IPC must not hold the household lock.
             let focus = tokio::task::spawn_blocking(hypr::active_window)
                 .await
                 .ok()
@@ -126,7 +119,6 @@ async fn main() -> anyhow::Result<()> {
             let app = &mut *g;
             screen_time::rollover_if_needed(&mut app.last_day, &mut app.household);
             screen_time::tick(&mut app.household, idle, focus);
-            app.household.self_device.update_available = update_available;
             persist(&app.household);
             take_overlay_hint(app, false);
         }
@@ -140,6 +132,26 @@ async fn main() -> anyhow::Result<()> {
             interval.tick().await;
             let mut g = overlay_app.lock().await;
             take_overlay_hint(&mut g, false);
+        }
+    });
+
+    let update_app = app.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(updates::CHECK_EVERY);
+        loop {
+            interval.tick().await;
+            // Not on the 1s/60s path — `omarchy-update-available` talks to the network.
+            let update_available = tokio::time::timeout(
+                updates::CHECK_TIMEOUT,
+                tokio::task::spawn_blocking(updates::update_available),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+            let mut g = update_app.lock().await;
+            g.household.self_device.update_available = update_available;
+            persist(&g.household);
         }
     });
 
@@ -262,6 +274,7 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         Rpc::PairJoin { code } => handle_pair_join(app, code).await,
         Rpc::PairConfirm { name } => handle_pair_confirm(app, name).await,
         Rpc::PairCancel => handle_pair_cancel(app).await,
+        Rpc::UpdatePush { id } => handle_update_push(app, id).await,
         rpc => handle_other(app, rpc).await,
     }
 }
@@ -275,8 +288,12 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     let mesh = g.mesh.clone();
     let result: anyhow::Result<()> = match rpc {
         Rpc::Status => Ok(()),
-        Rpc::PairCreate | Rpc::PairJoin { .. } | Rpc::PairConfirm { .. } | Rpc::PairCancel => {
-            unreachable!("pairing rpcs are handled separately")
+        Rpc::PairCreate
+        | Rpc::PairJoin { .. }
+        | Rpc::PairConfirm { .. }
+        | Rpc::PairCancel
+        | Rpc::UpdatePush { .. } => {
+            unreachable!("pairing and update-push rpcs are handled separately")
         }
         Rpc::Grant { id, minutes } => {
             if let Some(msg) = g.household.grant_to_peer(&id, minutes) {
@@ -311,13 +328,6 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             }
             hint_overlay = is_self;
             Ok(())
-        }
-        Rpc::UpdatePush { .. } => {
-            return RpcReply {
-                ok: false,
-                error: Some("not implemented".into()),
-                status: Some(snapshot(&g)),
-            };
         }
         Rpc::Ask { minutes } => {
             let from = g.household.self_device.id.clone();
@@ -524,6 +534,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
             let mut follow_up: Vec<(EndpointId, Wire)> = Vec::new();
             let mut refresh_peers = false;
             let mut hint_overlay = false;
+            let mut apply_update_from: Option<EndpointId> = None;
             let flush = {
                 let mut g = app.lock().await;
                 let local_is_parent = matches!(g.household.role, Role::Parent);
@@ -691,13 +702,18 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         false
                     }
                     Wire::UpdatePush => {
-                        follow_up.push((
-                            from,
-                            Wire::UpdateResult {
-                                ok: false,
-                                error: Some("not implemented".into()),
-                            },
-                        ));
+                        if local_is_parent {
+                            follow_up.push((
+                                from,
+                                Wire::UpdateResult {
+                                    ok: false,
+                                    error: Some("parent does not apply updates".into()),
+                                },
+                            ));
+                        } else if !g.update_in_flight {
+                            g.update_in_flight = true;
+                            apply_update_from = Some(from);
+                        }
                         false
                     }
                     Wire::PairConfirm { device } => {
@@ -714,9 +730,16 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         }
                         false
                     }
-                    Wire::UpdateResult { .. } | Wire::PairOffer { .. } | Wire::PairAck { .. } => {
+                    Wire::UpdateResult { ok, error } => {
+                        g.household.apply_update_result(&id, ok);
+                        match (ok, error.as_deref()) {
+                            (true, _) => info!(peer = %id, "update push ok"),
+                            (false, Some(e)) => warn!(peer = %id, error = %e, "update push err"),
+                            (false, None) => warn!(peer = %id, "update push err"),
+                        }
                         false
                     }
+                    Wire::PairOffer { .. } | Wire::PairAck { .. } => false,
                 };
                 persist(&g.household);
                 if hint_overlay {
@@ -738,6 +761,27 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
             let mesh = app.lock().await.mesh.clone();
             for (to, msg) in follow_up {
                 let _ = mesh.send(to, msg).await;
+            }
+            if let Some(from) = apply_update_from {
+                let app = app.clone();
+                tokio::spawn(async move {
+                    let (ok, error) = run_apply_update().await;
+                    let mesh = {
+                        let mut g = app.lock().await;
+                        g.update_in_flight = false;
+                        if ok {
+                            g.household.self_device.update_available = false;
+                        }
+                        persist(&g.household);
+                        g.mesh.clone()
+                    };
+                    if ok {
+                        info!("update push ok");
+                    } else {
+                        warn!(error = error.as_deref().unwrap_or(""), "update push err");
+                    }
+                    let _ = mesh.send(from, Wire::UpdateResult { ok, error }).await;
+                });
             }
         }
     }
@@ -838,6 +882,89 @@ fn confirm_wires(g: &mut App, to: &str) -> Vec<(EndpointId, Wire)> {
         }
     }
     out
+}
+
+async fn run_apply_update() -> (bool, Option<String>) {
+    match tokio::task::spawn_blocking(updates::apply_update).await {
+        Ok(Ok(_)) => (true, None),
+        Ok(Err(e)) => (false, Some(e.to_string())),
+        Err(e) => (false, Some(e.to_string())),
+    }
+}
+
+async fn handle_update_push(app: Arc<Mutex<App>>, id: String) -> RpcReply {
+    let mut g = app.lock().await;
+    let expired = expire_pairing(&mut g);
+    let mesh = g.mesh.clone();
+    let plan = match g.household.push_update(&id) {
+        Ok(p) => p,
+        Err(e) => {
+            return RpcReply {
+                ok: false,
+                error: Some(e.to_string()),
+                status: Some(snapshot(&g)),
+            };
+        }
+    };
+    match plan {
+        UpdatePushPlan::ApplyLocal => {
+            if g.update_in_flight {
+                return RpcReply {
+                    ok: false,
+                    error: Some("update already running".into()),
+                    status: Some(snapshot(&g)),
+                };
+            }
+            g.update_in_flight = true;
+            drop(g);
+            if expired {
+                let _ = mesh.set_pairing(false, None).await;
+            }
+            let (ok, error) = run_apply_update().await;
+            let mut g = app.lock().await;
+            g.update_in_flight = false;
+            if ok {
+                g.household.self_device.update_available = false;
+            }
+            persist(&g.household);
+            if ok {
+                info!("update push ok");
+            } else {
+                warn!(error = error.as_deref().unwrap_or(""), "update push err");
+            }
+            RpcReply {
+                ok,
+                error,
+                status: Some(snapshot(&g)),
+            }
+        }
+        UpdatePushPlan::Send(peer) => {
+            persist(&g.household);
+            let to = parse_eid(&peer).filter(|eid| *eid != g.mesh.id());
+            drop(g);
+            if expired {
+                let _ = mesh.set_pairing(false, None).await;
+            }
+            let send_err = match to {
+                Some(to) => mesh.send_sync(to, Wire::UpdatePush).await.err(),
+                None => Some(anyhow::anyhow!("unknown system")),
+            };
+            let g = app.lock().await;
+            let status = snapshot(&g);
+            match send_err {
+                None => RpcReply {
+                    ok: true,
+                    error: None,
+                    status: Some(status),
+                },
+                Some(e) => RpcReply {
+                    ok: false,
+                    error: Some(e.to_string()),
+                    status: Some(status),
+                },
+            }
+        }
+    }
 }
 
 async fn handle_pair_create(app: Arc<Mutex<App>>) -> RpcReply {
