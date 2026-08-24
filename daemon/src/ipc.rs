@@ -54,6 +54,18 @@ pub fn print_status(status: &Status, json: bool) {
     println!("Hearth  {}", status.self_device.name);
     println!("role    {:?}", status.role);
     println!("id      {}", status.self_device.endpoint_id);
+    if let Some(p) = &status.pairing {
+        println!("pairing  {}", p.code);
+        println!("ticket   {}", p.ticket);
+        if let Some(g) = p.guest_id.as_deref().or(p.guest_endpoint.as_deref()) {
+            let label = p
+                .guest_name
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(g);
+            println!("guest    {label}");
+        }
+    }
     for d in &status.devices {
         if d.id == status.self_device.id {
             continue;
@@ -66,5 +78,55 @@ pub fn print_status(status: &Status, json: bool) {
             d.limit_minutes + d.extra_minutes,
             d.app_title.clone().unwrap_or_else(|| "idle".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lan;
+    use crate::store;
+
+    #[tokio::test]
+    async fn isolates_xdg_runtime_data_and_lan_port() {
+        let _g = lan::ENV_LOCK.lock().await;
+        let data = store::test_dir();
+        let run = store::test_dir();
+        let prev_data = std::env::var("XDG_DATA_HOME").ok();
+        let prev_run = std::env::var("XDG_RUNTIME_DIR").ok();
+        let prev_lan = std::env::var("HEARTH_LAN").ok();
+        let prev_port = std::env::var("HEARTH_LAN_PORT").ok();
+        std::env::set_var("XDG_DATA_HOME", &data);
+        std::env::set_var("XDG_RUNTIME_DIR", &run);
+        std::env::set_var("HEARTH_LAN_PORT", "18499");
+        std::env::set_var("HEARTH_LAN", "1");
+
+        let house = store::household_path().unwrap();
+        assert!(
+            house.starts_with(&data),
+            "household.json under XDG_DATA_HOME, got {}",
+            house.display()
+        );
+        assert_eq!(socket_path(), run.join("hearthd.sock"));
+        assert_eq!(lan::port(), 18499);
+
+        match prev_data {
+            Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+            None => std::env::remove_var("XDG_DATA_HOME"),
+        }
+        match prev_run {
+            Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
+        match prev_lan {
+            Some(v) => std::env::set_var("HEARTH_LAN", v),
+            None => std::env::remove_var("HEARTH_LAN"),
+        }
+        match prev_port {
+            Some(v) => std::env::set_var("HEARTH_LAN_PORT", v),
+            None => std::env::remove_var("HEARTH_LAN_PORT"),
+        }
+        let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(run);
     }
 }

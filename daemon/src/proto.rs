@@ -321,13 +321,23 @@ pub struct TimeAsk {
     pub date_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Pairing {
+    #[serde(default)]
     pub code: String,
+    #[serde(default)]
     pub ticket: String,
+    #[serde(default)]
     pub host_id: String,
     pub guest_id: Option<String>,
     pub guest_endpoint: Option<String>,
+    #[serde(default)]
+    pub guest_name: Option<String>,
+    #[serde(default)]
+    pub expires_at: String,
+    /// Computed in `status()`, never persisted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub qr: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -430,7 +440,10 @@ pub enum Rpc {
     PairJoin {
         code: String,
     },
-    PairConfirm,
+    PairConfirm {
+        #[serde(default)]
+        name: Option<String>,
+    },
     PairCancel,
     Grant {
         id: String,
@@ -526,6 +539,45 @@ impl Device {
     pub fn set_path(&mut self, path: PathKind) {
         self.path = path;
         self.place = path.place().into();
+    }
+
+    pub fn for_peer(id: String, name: String, hostname: String, role: Role) -> Self {
+        let is_child = matches!(role, Role::Child);
+        let limit_minutes = if is_child { 120 } else { 0 };
+        let bedtime = if is_child {
+            "20:30".into()
+        } else {
+            String::new()
+        };
+        let wake = String::from("07:00");
+        Self {
+            id: id.clone(),
+            name,
+            hostname,
+            role,
+            paired: true,
+            online: true,
+            place: "home".into(),
+            app_class: None,
+            app_title: None,
+            minutes_today: 0,
+            limit_minutes,
+            extra_minutes: 0,
+            bedtime: bedtime.clone(),
+            wake: wake.clone(),
+            update_available: false,
+            locked: false,
+            endpoint_id: id,
+            path: PathKind::Lan,
+            schedule: Schedule::from_v1(limit_minutes, &bedtime, &wake),
+            schedule_revision: 0,
+            parent_lock: false,
+            r#override: None,
+            override_until: None,
+            date_key: String::new(),
+            tz: String::new(),
+            lock_reason: None,
+        }
     }
 }
 

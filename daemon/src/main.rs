@@ -1,6 +1,7 @@
 use chrono::Datelike;
 use hearth::hypr;
 use hearth::ipc;
+use hearth::lan;
 use hearth::mesh::{self, MeshEvent, MeshHandle};
 use hearth::migrate;
 use hearth::pairing;
@@ -20,7 +21,6 @@ use tracing::{info, warn};
 
 struct App {
     household: Household,
-    pairing: Option<hearth::proto::Pairing>,
     mesh: MeshHandle,
     last_day: u32,
     mesh_ready: bool,
@@ -53,16 +53,23 @@ async fn main() -> anyhow::Result<()> {
     if was_v1 && path.exists() {
         store::backup_v1_once(&path)?;
     }
+    if household.pairing.as_ref().is_some_and(pairing::is_expired) {
+        household.pairing = None;
+    }
     store::save(&path, &household)?;
     info!(id = %household.self_device.endpoint_id, "hearthd listening");
 
-    let peers = peer_ids(&household);
+    let peers = allowlist(&household);
     let _ = mesh.set_peers(peers).await;
+    if matches!(household.role, Role::Parent) {
+        if let Some(p) = &household.pairing {
+            let _ = mesh.set_pairing(true, Some(p.code.clone())).await;
+        }
+    }
 
     let app = Arc::new(Mutex::new(App {
         last_day: chrono::Local::now().ordinal(),
         household,
-        pairing: None,
         mesh: mesh.clone(),
         mesh_ready: false,
     }));
@@ -73,6 +80,11 @@ async fn main() -> anyhow::Result<()> {
         online_mesh.wait_online().await;
         online_app.lock().await.mesh_ready = true;
         info!("mesh_ready=true");
+    });
+
+    let beacon_app = app.clone();
+    tokio::spawn(async move {
+        lan_beacon_loop(beacon_app).await;
     });
 
     let listener = ipc::bind().await?;
@@ -163,9 +175,36 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn snapshot(g: &App) -> Status {
-    let mut s = g.household.status(g.pairing.clone());
-    s.mesh_ready = g.mesh_ready;
-    s
+    g.household.status(g.mesh_ready)
+}
+
+fn allowlist(h: &Household) -> BTreeSet<EndpointId> {
+    let mut ids = peer_ids(h);
+    if let Some(p) = &h.pairing {
+        for cand in [p.guest_id.as_deref(), p.guest_endpoint.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(id) = parse_eid(cand) {
+                ids.insert(id);
+            }
+        }
+    }
+    ids
+}
+
+fn expire_pairing(g: &mut App) -> bool {
+    if g.household
+        .pairing
+        .as_ref()
+        .is_some_and(pairing::is_expired)
+    {
+        g.household.pairing = None;
+        persist(&g.household);
+        true
+    } else {
+        false
+    }
 }
 
 fn peer_ids(h: &Household) -> BTreeSet<EndpointId> {
@@ -208,74 +247,25 @@ async fn flush_outbox(app: &Arc<Mutex<App>>, peer: &str) {
 }
 
 async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
+    match rpc {
+        Rpc::PairCreate => handle_pair_create(app).await,
+        Rpc::PairJoin { code } => handle_pair_join(app, code).await,
+        Rpc::PairConfirm { name } => handle_pair_confirm(app, name).await,
+        Rpc::PairCancel => handle_pair_cancel(app).await,
+        rpc => handle_other(app, rpc).await,
+    }
+}
+
+async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     let mut outgoing: Option<(EndpointId, Wire)> = None;
-    let mut pairing_gate: Option<(bool, Option<String>)> = None;
-    let mut refresh_peers = false;
 
     let mut g = app.lock().await;
+    let expired = expire_pairing(&mut g);
+    let mesh = g.mesh.clone();
     let result: anyhow::Result<()> = match rpc {
         Rpc::Status => Ok(()),
-        Rpc::PairCreate => {
-            let code = pairing::short_code();
-            let ticket = pairing::ticket(&g.household.self_device.endpoint_id, &code);
-            g.pairing = Some(hearth::proto::Pairing {
-                code: code.clone(),
-                ticket: ticket.clone(),
-                host_id: g.household.self_device.id.clone(),
-                guest_id: None,
-                guest_endpoint: None,
-            });
-            info!("pairing {code}");
-            eprintln!("{}", pairing::qr_string(&ticket));
-            pairing_gate = Some((true, Some(code)));
-            Ok(())
-        }
-        Rpc::PairJoin { code } => {
-            if let Some(p) = g.pairing.clone() {
-                if pairing::codes_match(&p.code, &code) {
-                    g.pairing = Some(hearth::proto::Pairing {
-                        guest_id: Some(g.household.self_device.id.clone()),
-                        guest_endpoint: Some(g.household.self_device.endpoint_id.clone()),
-                        ..p
-                    });
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!("code does not match"))
-                }
-            } else {
-                Err(anyhow::anyhow!(
-                    "no household is pairing — start from the parent system"
-                ))
-            }
-        }
-        Rpc::PairConfirm => {
-            if let Some(p) = g.pairing.take() {
-                pairing_gate = Some((false, None));
-                if let Some(guest_id) = p.guest_id.clone() {
-                    if g.household.self_device.id != guest_id {
-                        let mut device = g.household.self_device.clone();
-                        device.id = guest_id.clone();
-                        device.name = guest_id.clone();
-                        device.role = Role::Child;
-                        device.paired = true;
-                        device.online = true;
-                        device.path = PathKind::Lan;
-                        device.endpoint_id = p.guest_endpoint.clone().unwrap_or_default();
-                        g.household.peers.insert(guest_id, device);
-                        refresh_peers = true;
-                    } else {
-                        g.household.self_device.paired = true;
-                    }
-                }
-                Ok(())
-            } else {
-                Err(anyhow::anyhow!("nothing to confirm"))
-            }
-        }
-        Rpc::PairCancel => {
-            g.pairing = None;
-            pairing_gate = Some((false, None));
-            Ok(())
+        Rpc::PairCreate | Rpc::PairJoin { .. } | Rpc::PairConfirm { .. } | Rpc::PairCancel => {
+            unreachable!("pairing rpcs are handled separately")
         }
         Rpc::Grant { id, minutes } => {
             if let Some(msg) = g.household.grant_to_peer(&id, minutes) {
@@ -432,19 +422,10 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     };
 
     persist(&g.household);
-    let mesh = g.mesh.clone();
-    let peers = if refresh_peers {
-        Some(peer_ids(&g.household))
-    } else {
-        None
-    };
     drop(g);
 
-    if let Some((live, code)) = pairing_gate {
-        let _ = mesh.set_pairing(live, code).await;
-    }
-    if let Some(peers) = peers {
-        let _ = mesh.set_peers(peers).await;
+    if expired {
+        let _ = mesh.set_pairing(false, None).await;
     }
 
     let send_err = match outgoing {
@@ -496,44 +477,67 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
             }
             persist(&g.household);
         }
+        MeshEvent::PairingRateLimited => {
+            let mesh = {
+                let mut g = app.lock().await;
+                g.household.pairing = None;
+                persist(&g.household);
+                g.mesh.clone()
+            };
+            let _ = mesh.set_pairing(false, None).await;
+            let peers = allowlist(&app.lock().await.household);
+            let _ = mesh.set_peers(peers).await;
+        }
         MeshEvent::IncomingUnknown { from, msg } => {
             if let Wire::PairAck { code, device } = msg {
-                let mut g = app.lock().await;
-                if let Some(p) = g.pairing.as_mut() {
-                    if pairing::codes_match(&p.code, &code) {
-                        p.guest_id = Some(device.id);
-                        p.guest_endpoint = Some(from.to_string());
+                let from_id = from.to_string();
+                let mesh = {
+                    let mut g = app.lock().await;
+                    let live =
+                        g.household.pairing.as_ref().map(|p| {
+                            !pairing::is_expired(p) && pairing::codes_match(&p.code, &code)
+                        });
+                    if live == Some(true) {
+                        let name = if !device.name.is_empty() && device.name != device.id {
+                            Some(device.name)
+                        } else if !device.hostname.is_empty() {
+                            Some(device.hostname)
+                        } else if !device.name.is_empty() {
+                            Some(device.name)
+                        } else {
+                            None
+                        };
+                        if let Some(p) = g.household.pairing.as_mut() {
+                            pairing::record_guest(p, &from_id, name);
+                        }
+                        persist(&g.household);
                     }
-                }
+                    g.mesh.clone()
+                };
+                let peers = allowlist(&app.lock().await.household);
+                let _ = mesh.set_peers(peers).await;
             }
         }
         MeshEvent::Recv { from, msg, path } => {
             let id = from.to_string();
             let mut follow_up: Vec<(EndpointId, Wire)> = Vec::new();
+            let mut refresh_peers = false;
             let flush = {
                 let mut g = app.lock().await;
                 let local_is_parent = matches!(g.household.role, Role::Parent);
                 let flush = match msg {
-                    Wire::Hello { telem } | Wire::Heartbeat { telem } => {
-                        if local_is_parent {
-                            let household = &mut g.household;
-                            if let Some(peer) = household.peers.get_mut(&id) {
-                                let outbox = household.outbox.get_mut(&id);
-                                merge_child_telemetry(peer, &mut household.asks, outbox, &telem);
-                            }
-                            if let Some(peer) = household.peers.get_mut(&id) {
-                                peer.set_path(path);
-                            }
-                        } else if let Some(peer) = g.household.peers.get_mut(&id) {
-                            peer.online = true;
-                            peer.set_path(path);
-                            if !telem.name.is_empty() {
-                                peer.name = telem.name;
-                            }
-                            if !telem.hostname.is_empty() {
-                                peer.hostname = telem.hostname;
-                            }
+                    Wire::Hello { telem } => {
+                        apply_telem(&mut g, &id, &telem, path, local_is_parent);
+                        maybe_fill_guest_name(&mut g, &id, &telem.name);
+                        let extra = try_auto_complete(&mut g, &id);
+                        if !extra.is_empty() {
+                            refresh_peers = true;
+                            follow_up.extend(extra);
                         }
+                        true
+                    }
+                    Wire::Heartbeat { telem } => {
+                        apply_telem(&mut g, &id, &telem, path, local_is_parent);
                         true
                     }
                     Wire::Authority {
@@ -688,10 +692,23 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         ));
                         false
                     }
-                    Wire::UpdateResult { .. }
-                    | Wire::PairOffer { .. }
-                    | Wire::PairAck { .. }
-                    | Wire::PairConfirm { .. } => false,
+                    Wire::PairConfirm { device } => {
+                        let name = if device.name.is_empty() {
+                            None
+                        } else {
+                            Some(device.name)
+                        };
+                        maybe_fill_guest_name(&mut g, &id, name.as_deref().unwrap_or(""));
+                        let extra = try_auto_complete(&mut g, &id);
+                        if !extra.is_empty() {
+                            refresh_peers = true;
+                            follow_up.extend(extra);
+                        }
+                        false
+                    }
+                    Wire::UpdateResult { .. } | Wire::PairOffer { .. } | Wire::PairAck { .. } => {
+                        false
+                    }
                 };
                 persist(&g.household);
                 flush
@@ -699,10 +716,285 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
             if flush {
                 flush_outbox(app, &id).await;
             }
+            if refresh_peers {
+                let (mesh, peers) = {
+                    let g = app.lock().await;
+                    (g.mesh.clone(), allowlist(&g.household))
+                };
+                let _ = mesh.set_pairing(false, None).await;
+                let _ = mesh.set_peers(peers).await;
+            }
             let mesh = app.lock().await.mesh.clone();
             for (to, msg) in follow_up {
                 let _ = mesh.send(to, msg).await;
             }
+        }
+    }
+}
+
+fn apply_telem(
+    g: &mut App,
+    id: &str,
+    telem: &hearth::proto::Telemetry,
+    path: PathKind,
+    local_is_parent: bool,
+) {
+    if local_is_parent {
+        let household = &mut g.household;
+        if let Some(peer) = household.peers.get_mut(id) {
+            let outbox = household.outbox.get_mut(id);
+            merge_child_telemetry(peer, &mut household.asks, outbox, telem);
+        }
+        if let Some(peer) = household.peers.get_mut(id) {
+            peer.set_path(path);
+        }
+    } else if let Some(peer) = g.household.peers.get_mut(id) {
+        peer.online = true;
+        peer.set_path(path);
+        if !telem.name.is_empty() {
+            peer.name = telem.name.clone();
+        }
+        if !telem.hostname.is_empty() {
+            peer.hostname = telem.hostname.clone();
+        }
+    }
+}
+
+fn maybe_fill_guest_name(g: &mut App, from: &str, name: &str) {
+    if name.is_empty() {
+        return;
+    }
+    if let Some(p) = g.household.pairing.as_mut() {
+        let matches_guest =
+            p.guest_id.as_deref() == Some(from) || p.guest_endpoint.as_deref() == Some(from);
+        if matches_guest && p.guest_name.as_deref().unwrap_or("").is_empty() {
+            p.guest_name = Some(name.to_string());
+        }
+    }
+}
+
+fn guest_matches(p: &hearth::proto::Pairing, from: &str) -> bool {
+    p.guest_id.as_deref() == Some(from) || p.guest_endpoint.as_deref() == Some(from)
+}
+
+fn try_auto_complete(g: &mut App, from: &str) -> Vec<(EndpointId, Wire)> {
+    let Some(p) = g.household.pairing.as_ref() else {
+        return Vec::new();
+    };
+    if pairing::is_expired(p) {
+        g.household.pairing = None;
+        return Vec::new();
+    }
+    if !guest_matches(p, from) {
+        return Vec::new();
+    }
+    match g.household.trust_pairing(None) {
+        Ok(_) => confirm_wires(g, from),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn confirm_wires(g: &mut App, to: &str) -> Vec<(EndpointId, Wire)> {
+    let Some(eid) = parse_eid(to) else {
+        return Vec::new();
+    };
+    if eid == g.mesh.id() {
+        return Vec::new();
+    }
+    let mut out = vec![
+        (
+            eid,
+            Wire::PairConfirm {
+                device: g.household.self_device.clone(),
+            },
+        ),
+        (
+            eid,
+            Wire::Hello {
+                telem: g.household.self_device.telemetry(),
+            },
+        ),
+    ];
+    if matches!(g.household.role, Role::Parent) {
+        if let Some(peer) = g.household.peers.get(to) {
+            let auth = Authority::from_device(peer);
+            g.household
+                .outbox
+                .entry(to.to_string())
+                .or_default()
+                .replace_authority(auth.clone());
+            out.push((eid, auth.into()));
+        }
+    }
+    out
+}
+
+async fn handle_pair_create(app: Arc<Mutex<App>>) -> RpcReply {
+    let (mesh, code) = {
+        let mut g = app.lock().await;
+        if !matches!(g.household.role, Role::Parent) {
+            return RpcReply {
+                ok: false,
+                error: Some("only the parent can start pairing".into()),
+                status: Some(snapshot(&g)),
+            };
+        }
+        let p = pairing::mint(&g.household.self_device.endpoint_id);
+        let code = p.code.clone();
+        tracing::debug!(last4 = %pairing::last4(&code), "pairing start");
+        g.household.pairing = Some(p);
+        persist(&g.household);
+        (g.mesh.clone(), code)
+    };
+    let _ = mesh.set_pairing(true, Some(code)).await;
+    let g = app.lock().await;
+    RpcReply {
+        ok: true,
+        error: None,
+        status: Some(snapshot(&g)),
+    }
+}
+
+async fn handle_pair_join(app: Arc<Mutex<App>>, raw: String) -> RpcReply {
+    let (mesh, self_device, blocked) = {
+        let g = app.lock().await;
+        (
+            g.mesh.clone(),
+            g.household.self_device.clone(),
+            matches!(g.household.role, Role::Child) && g.household.self_device.paired,
+        )
+    };
+    if blocked {
+        let g = app.lock().await;
+        return RpcReply {
+            ok: false,
+            error: Some("already paired".into()),
+            status: Some(snapshot(&g)),
+        };
+    }
+    match pairing::join_parent(&mesh, self_device, &raw).await {
+        Ok(join) => {
+            let mut g = app.lock().await;
+            g.household.adopt_join(&join);
+            persist(&g.household);
+            let mesh = g.mesh.clone();
+            let peers = allowlist(&g.household);
+            let status = snapshot(&g);
+            drop(g);
+            let _ = mesh.set_peers(peers).await;
+            RpcReply {
+                ok: true,
+                error: None,
+                status: Some(status),
+            }
+        }
+        Err(e) => {
+            let g = app.lock().await;
+            RpcReply {
+                ok: false,
+                error: Some(e.to_string()),
+                status: Some(snapshot(&g)),
+            }
+        }
+    }
+}
+
+async fn handle_pair_confirm(app: Arc<Mutex<App>>, name: Option<String>) -> RpcReply {
+    let (mesh, peers, wires, err) = {
+        let mut g = app.lock().await;
+        match g.household.trust_pairing(name) {
+            Ok(peer) => {
+                persist(&g.household);
+                let wires = confirm_wires(&mut g, &peer.id);
+                (g.mesh.clone(), allowlist(&g.household), wires, None)
+            }
+            Err(e) => (
+                g.mesh.clone(),
+                allowlist(&g.household),
+                Vec::new(),
+                Some(e.to_string()),
+            ),
+        }
+    };
+    let _ = mesh.set_pairing(false, None).await;
+    let _ = mesh.set_peers(peers).await;
+    for (to, msg) in wires {
+        if let Err(e) = mesh.send_sync(to, msg).await {
+            warn!("pair confirm send: {e:#}");
+        }
+    }
+    let g = app.lock().await;
+    RpcReply {
+        ok: err.is_none(),
+        error: err,
+        status: Some(snapshot(&g)),
+    }
+}
+
+async fn handle_pair_cancel(app: Arc<Mutex<App>>) -> RpcReply {
+    let mesh = {
+        let mut g = app.lock().await;
+        g.household.pairing = None;
+        persist(&g.household);
+        g.mesh.clone()
+    };
+    let _ = mesh.set_pairing(false, None).await;
+    let peers = allowlist(&app.lock().await.household);
+    let _ = mesh.set_peers(peers).await;
+    let g = app.lock().await;
+    RpcReply {
+        ok: true,
+        error: None,
+        status: Some(snapshot(&g)),
+    }
+}
+
+async fn lan_beacon_loop(app: Arc<Mutex<App>>) {
+    if !lan::enabled() {
+        return;
+    }
+    let port = lan::port();
+    let sock = match lan::bind_sender(port) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!("lan beacon bind: {e:#}");
+            return;
+        }
+    };
+    let mut interval = tokio::time::interval(lan::BEACON_EVERY);
+    loop {
+        interval.tick().await;
+        let (offer, expired) = {
+            let mut g = app.lock().await;
+            if expire_pairing(&mut g) {
+                (None, true)
+            } else if !matches!(g.household.role, Role::Parent) {
+                (None, false)
+            } else if let Some(p) = g.household.pairing.clone() {
+                let name = if g.household.self_device.name.is_empty() {
+                    g.household.self_device.hostname.clone()
+                } else {
+                    g.household.self_device.name.clone()
+                };
+                (
+                    Some(Wire::PairOffer {
+                        code: p.code,
+                        ticket: p.ticket,
+                        endpoint_id: g.household.self_device.endpoint_id.clone(),
+                        name,
+                    }),
+                    false,
+                )
+            } else {
+                (None, false)
+            }
+        };
+        if expired {
+            let mesh = app.lock().await.mesh.clone();
+            let _ = mesh.set_pairing(false, None).await;
+        }
+        if let Some(offer) = offer {
+            let _ = lan::send_offer(&sock, port, &offer).await;
         }
     }
 }

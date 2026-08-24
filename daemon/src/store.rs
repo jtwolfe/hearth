@@ -76,9 +76,16 @@ impl Household {
         }
     }
 
-    pub fn status(&self, pairing: Option<crate::proto::Pairing>) -> Status {
+    pub fn status(&self, mesh_ready: bool) -> Status {
         let mut devices: Vec<Device> = self.peers.values().cloned().collect();
         devices.insert(0, self.self_device.clone());
+        let pairing = self.pairing.clone().and_then(|p| {
+            if crate::pairing::is_expired(&p) {
+                None
+            } else {
+                Some(crate::pairing::with_qr(p))
+            }
+        });
         Status {
             ok: true,
             role: self.role.clone(),
@@ -86,8 +93,68 @@ impl Household {
             devices,
             pairing,
             asks: self.asks.clone(),
-            mesh_ready: false,
+            mesh_ready,
         }
+    }
+
+    pub fn adopt_join(&mut self, join: &crate::pairing::JoinResult) {
+        self.pairing = Some(Pairing {
+            code: crate::pairing::display_code(&join.code),
+            ticket: join.ticket.clone(),
+            host_id: join.parent_id.clone(),
+            guest_id: Some(join.parent_id.clone()),
+            guest_endpoint: Some(join.parent_id.clone()),
+            guest_name: join.parent_name.clone(),
+            expires_at: crate::pairing::expires_at_rfc3339(),
+            qr: Vec::new(),
+        });
+    }
+
+    pub fn trust_pairing(&mut self, name: Option<String>) -> anyhow::Result<Device> {
+        let pending = self
+            .pairing
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("nothing to confirm"))?;
+        if crate::pairing::is_expired(pending) {
+            self.pairing = None;
+            anyhow::bail!("pairing expired");
+        }
+        if pending.guest_id.is_none() && pending.guest_endpoint.is_none() {
+            anyhow::bail!("no system to trust yet");
+        }
+        let p = self.pairing.take().expect("pairing");
+        let id = p
+            .guest_id
+            .clone()
+            .or(p.guest_endpoint.clone())
+            .expect("guest");
+        let endpoint = p.guest_endpoint.clone().unwrap_or_else(|| id.clone());
+        let hostname = p.guest_name.clone().unwrap_or_default();
+        let label = name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                p.guest_name
+                    .clone()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            })
+            .unwrap_or_else(|| crate::pairing::short_id(&id));
+        let role = match self.role {
+            Role::Parent => Role::Child,
+            Role::Child => Role::Parent,
+        };
+        let mut device = Device::for_peer(id.clone(), label, hostname, role);
+        device.endpoint_id = endpoint;
+        device.paired = true;
+        device.online = true;
+        if matches!(self.role, Role::Child) {
+            self.self_device.paired = true;
+        }
+        self.peers.insert(id, device.clone());
+        Ok(device)
     }
 
     pub fn peer_mut(&mut self, id: &str) -> Option<&mut Device> {
@@ -176,7 +243,15 @@ pub fn load(path: &Path) -> anyhow::Result<Household> {
 }
 
 pub fn save(path: &Path, household: &Household) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec_pretty(household)?;
+    let bytes = if household.pairing.as_ref().is_some_and(|p| !p.qr.is_empty()) {
+        let mut household = household.clone();
+        if let Some(p) = household.pairing.as_mut() {
+            p.qr.clear();
+        }
+        serde_json::to_vec_pretty(&household)?
+    } else {
+        serde_json::to_vec_pretty(household)?
+    };
     write_bytes_600(path, &bytes)
 }
 
