@@ -1,0 +1,30 @@
+[package]
+name = "hearth"
+version = "0.1.0"
+edition = "2021"
+description = "Household mesh for Omarchy — screen time, updates, and presence over Iroh"
+license = "MIT"
+authors = ["Jim Wolfe"]
+repository = "https://github.com/jtwolfe/hearth"
+
+[[bin]]
+name = "hearthd"
+path = "src/main.rs"
+
+[[bin]]
+name = "hearth"
+path = "src/ctl.rs"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+iroh = "1"
+qrcode = "0.14"
+rand = "0.8"
+chrono = { version = "0.4", features = ["clock", "serde"] }
+directories = "5"
