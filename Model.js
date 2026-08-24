@@ -10,8 +10,134 @@ function parseStatus(raw) {
 
 function remaining(device) {
   if (!device) return 0
-  var cap = (device.limit_minutes || 0) + (device.extra_minutes || 0)
+  var cap = todayCap(device)
   return Math.max(0, cap - (device.minutes_today || 0))
+}
+
+function todayCap(device) {
+  if (!device) return 0
+  return (device.limit_minutes || 0) + (device.extra_minutes || 0)
+}
+
+function lockReasonLabel(device) {
+  if (!device) return ""
+  return device.lock_reason || ""
+}
+
+function unreadCount(status) {
+  if (!status) return 0
+  return status.unread || 0
+}
+
+var WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+var WEEKDAY_LABELS = { mon: "Mon", tue: "Tue", wed: "Wed", thu: "Thu", fri: "Fri", sat: "Sat", sun: "Sun" }
+
+function weekdayKeys() { return WEEKDAYS }
+
+function weekdayLabel(day) { return WEEKDAY_LABELS[day] || day }
+
+function clone(obj) {
+  return JSON.parse(JSON.stringify(obj || {}))
+}
+
+function defaultDayPlan() {
+  return {
+    windows: [{ start: "07:00", end: "20:30" }],
+    bedtime: "20:30",
+    wake: "07:00",
+    cap_minutes: 120
+  }
+}
+
+function defaultSchedule(tz) {
+  var w = {}
+  var p = defaultDayPlan()
+  for (var i = 0; i < WEEKDAYS.length; i++) w[WEEKDAYS[i]] = clone(p)
+  return { timezone: tz || "Local", weekdays: w }
+}
+
+function normalizePlan(p) {
+  p = p || {}
+  var windows = []
+  if (Array.isArray(p.windows)) {
+    for (var i = 0; i < p.windows.length; i++) {
+      windows.push({ start: p.windows[i].start || "", end: p.windows[i].end || "" })
+    }
+  }
+  return {
+    windows: windows,
+    bedtime: p.bedtime || "",
+    wake: p.wake || "",
+    cap_minutes: p.cap_minutes || 0
+  }
+}
+
+function cloneSchedule(s) {
+  var out = defaultSchedule(s && s.timezone)
+  if (!s || !s.weekdays) return out
+  for (var i = 0; i < WEEKDAYS.length; i++) {
+    var k = WEEKDAYS[i]
+    if (s.weekdays[k]) out.weekdays[k] = normalizePlan(s.weekdays[k])
+  }
+  if (s.timezone) out.timezone = s.timezone
+  return out
+}
+
+function dayPlan(schedule, day) {
+  if (!schedule || !schedule.weekdays || !schedule.weekdays[day]) return defaultDayPlan()
+  return schedule.weekdays[day]
+}
+
+function patchDay(schedule, day, fields) {
+  var s = cloneSchedule(schedule)
+  var p = s.weekdays[day] || defaultDayPlan()
+  if (fields.bedtime !== undefined) p.bedtime = fields.bedtime
+  if (fields.wake !== undefined) p.wake = fields.wake
+  if (fields.cap_minutes !== undefined) p.cap_minutes = fields.cap_minutes
+  if (fields.windows !== undefined) p.windows = fields.windows
+  s.weekdays[day] = p
+  return s
+}
+
+function copyPlanToDays(schedule, fromDay, days) {
+  var s = cloneSchedule(schedule)
+  var p = clone(s.weekdays[fromDay] || defaultDayPlan())
+  for (var i = 0; i < days.length; i++) s.weekdays[days[i]] = clone(p)
+  return s
+}
+
+function addWindow(schedule, day) {
+  var s = cloneSchedule(schedule)
+  var p = s.weekdays[day] || defaultDayPlan()
+  p.windows = (p.windows || []).concat([{ start: p.wake || "07:00", end: p.bedtime || "20:30" }])
+  s.weekdays[day] = p
+  return s
+}
+
+function removeWindow(schedule, day, index) {
+  var s = cloneSchedule(schedule)
+  var p = s.weekdays[day] || defaultDayPlan()
+  p.windows = (p.windows || []).filter(function(_, i) { return i !== index })
+  s.weekdays[day] = p
+  return s
+}
+
+function setWindow(schedule, day, index, start, end) {
+  var s = cloneSchedule(schedule)
+  var p = s.weekdays[day] || defaultDayPlan()
+  if (!p.windows) p.windows = []
+  if (!p.windows[index]) p.windows[index] = { start: "", end: "" }
+  if (start !== undefined) p.windows[index].start = start
+  if (end !== undefined) p.windows[index].end = end
+  s.weekdays[day] = p
+  return s
+}
+
+function scheduleSummary(device) {
+  if (!device) return ""
+  var bed = device.bedtime || "off"
+  var cap = device.limit_minutes ? formatMinutes(device.limit_minutes) : "no cap"
+  return "Bedtime " + bed + " · " + cap
 }
 
 function formatMinutes(n) {

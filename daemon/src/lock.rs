@@ -1,8 +1,8 @@
 //! Parental lock overlay hint. Not omarchy.lock / loginctl / omarchy-system-lock.
 //!
 //! Visibility is polled `status.self.locked`. `apply_overlay_hint` is optional
-//! and must return without waiting on QML. Schedule reasons stay the 60s tick
-//! until PR 5; parent_lock + override_until are the PR 4 source of truth.
+//! and must return without waiting on QML. Schedule reasons come from
+//! `policy::evaluate`; this module applies the parent_lock bit and overlay hint.
 
 use crate::proto::Device;
 use chrono::{DateTime, Local};
@@ -73,8 +73,8 @@ pub fn parse_override_until(raw: Option<&str>) -> Option<DateTime<Local>> {
 pub fn lock_state(d: &Device) -> LockState {
     LockState {
         parent_lock: d.parent_lock,
-        // PR 5 fills schedule reasons from policy::evaluate. Until then the
-        // 60s tick writes `Device.locked` for bedtime/cap directly.
+        // Parent-lock bit only. `policy::evaluate` writes Device.locked from
+        // parent_lock OR schedule reasons (and callers evaluate immediately).
         reasons: Vec::new(),
         override_until: parse_override_until(d.override_until.as_deref()),
     }

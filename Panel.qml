@@ -20,6 +20,16 @@ Panel {
   property string joinCode: ""
   property string screen: "home"
   property double dismissArmedAt: 0
+  property string scheduleDeviceId: ""
+  property string scheduleName: ""
+  property string scheduleDay: "mon"
+  property var scheduleDraft: ({})
+  property int scheduleNonce: 0
+  readonly property var editPlan: {
+    root.scheduleNonce
+    return Model.dayPlan(root.scheduleDraft, root.scheduleDay)
+  }
+  readonly property bool scheduleScreen: root.screen === "schedule"
 
   readonly property color foreground: bar ? bar.foreground : Color.foreground
   readonly property color urgent: bar ? bar.urgent : Color.urgent
@@ -59,6 +69,27 @@ Panel {
 
   function armDismiss() {
     root.dismissArmedAt = Date.now() + 250
+  }
+
+  function openSchedule(device) {
+    root.armDismiss()
+    root.scheduleDeviceId = device.id
+    root.scheduleName = device.name || Model.shortId(device.id)
+    root.scheduleDraft = Model.cloneSchedule(device.schedule)
+    root.scheduleDay = "mon"
+    root.scheduleNonce = root.scheduleNonce + 1
+    root.screen = "schedule"
+  }
+
+  function updateEditPlan(fields) {
+    root.scheduleDraft = Model.patchDay(root.scheduleDraft, root.scheduleDay, fields)
+    root.scheduleNonce = root.scheduleNonce + 1
+  }
+
+  function saveSchedule() {
+    hearth.setSchedule(root.scheduleDeviceId, JSON.stringify(root.scheduleDraft))
+    root.armDismiss()
+    root.screen = "home"
   }
 
   // Bar.qml sizes the slot from this root's implicit size. Without these
@@ -263,6 +294,10 @@ Panel {
                     text: "Update"
                     onClicked: hearth.pushUpdate(modelData.id)
                   }
+                  Button {
+                    text: "Schedule"
+                    onClicked: root.openSchedule(modelData)
+                  }
                 }
                 Text {
                   visible: !!modelData.update_error
@@ -294,7 +329,7 @@ Panel {
               visible: !!self.paired
               width: parent.width
               wrapMode: Text.WordWrap
-              text: "Bedtime " + (self.bedtime || "off")
+              text: Model.scheduleSummary(self)
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -315,7 +350,7 @@ Panel {
           }
 
           Column {
-            visible: root.pairingHost
+            visible: root.pairingHost && !root.scheduleScreen
             width: parent.width
             spacing: Style.space(8)
             Text {
@@ -401,7 +436,7 @@ Panel {
           }
 
           Column {
-            visible: root.pairingGuest
+            visible: root.pairingGuest && !root.scheduleScreen
             width: parent.width
             spacing: Style.space(8)
             Text {
@@ -435,7 +470,7 @@ Panel {
           }
 
           Column {
-            visible: root.pairingJoin
+            visible: root.pairingJoin && !root.scheduleScreen
             width: parent.width
             spacing: Style.space(8)
             TextField {
@@ -451,6 +486,159 @@ Panel {
             Button {
               text: "Back"
               onClicked: root.screen = "home"
+            }
+          }
+
+          Column {
+            visible: root.scheduleScreen
+            width: parent.width
+            spacing: Style.space(8)
+
+            Button {
+              text: "Back"
+              onClicked: {
+                root.armDismiss()
+                root.screen = "home"
+              }
+            }
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "Schedule · " + (root.scheduleName || "")
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "Times are on the child's clock."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Flow {
+              width: parent.width
+              spacing: Style.space(6)
+              Repeater {
+                model: Model.weekdayKeys()
+                Button {
+                  text: Model.weekdayLabel(modelData)
+                  highlighted: root.scheduleDay === modelData
+                  onClicked: {
+                    root.scheduleDay = modelData
+                    root.scheduleNonce = root.scheduleNonce + 1
+                  }
+                }
+              }
+            }
+            Flow {
+              width: parent.width
+              spacing: Style.space(6)
+              Button {
+                text: "Weekdays"
+                onClicked: {
+                  root.scheduleDraft = Model.copyPlanToDays(root.scheduleDraft, root.scheduleDay, ["mon", "tue", "wed", "thu", "fri"])
+                  root.scheduleNonce = root.scheduleNonce + 1
+                }
+              }
+              Button {
+                text: "Weekend"
+                onClicked: {
+                  root.scheduleDraft = Model.copyPlanToDays(root.scheduleDraft, root.scheduleDay, ["sat", "sun"])
+                  root.scheduleNonce = root.scheduleNonce + 1
+                }
+              }
+              Button {
+                text: "Copy to all days"
+                onClicked: {
+                  root.scheduleDraft = Model.copyPlanToDays(root.scheduleDraft, root.scheduleDay, Model.weekdayKeys())
+                  root.scheduleNonce = root.scheduleNonce + 1
+                }
+              }
+            }
+            NumberField {
+              width: parent.width
+              label: "Daily cap (minutes, 0 = off)"
+              from: 0
+              to: 1440
+              value: root.editPlan.cap_minutes || 0
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onModified: function(v) { root.updateEditPlan({ cap_minutes: v }) }
+            }
+            Text {
+              text: "Bedtime (HH:MM)"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            TextField {
+              width: parent.width
+              text: root.editPlan.bedtime || ""
+              placeholderText: "20:30"
+              onEditingFinished: root.updateEditPlan({ bedtime: text })
+            }
+            Text {
+              text: "Wake (HH:MM)"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            TextField {
+              width: parent.width
+              text: root.editPlan.wake || ""
+              placeholderText: "07:00"
+              onEditingFinished: root.updateEditPlan({ wake: text })
+            }
+            Text {
+              text: "Windows"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Repeater {
+              model: root.editPlan.windows || []
+              Row {
+                width: parent.width
+                spacing: Style.space(6)
+                TextField {
+                  width: Math.floor((parent.width - Style.space(60)) / 2)
+                  text: modelData.start || ""
+                  placeholderText: "07:00"
+                  onEditingFinished: {
+                    root.scheduleDraft = Model.setWindow(root.scheduleDraft, root.scheduleDay, index, text, undefined)
+                    root.scheduleNonce = root.scheduleNonce + 1
+                  }
+                }
+                TextField {
+                  width: Math.floor((parent.width - Style.space(60)) / 2)
+                  text: modelData.end || ""
+                  placeholderText: "20:30"
+                  onEditingFinished: {
+                    root.scheduleDraft = Model.setWindow(root.scheduleDraft, root.scheduleDay, index, undefined, text)
+                    root.scheduleNonce = root.scheduleNonce + 1
+                  }
+                }
+                Button {
+                  text: "×"
+                  onClicked: {
+                    root.scheduleDraft = Model.removeWindow(root.scheduleDraft, root.scheduleDay, index)
+                    root.scheduleNonce = root.scheduleNonce + 1
+                  }
+                }
+              }
+            }
+            Button {
+              text: "Add window"
+              onClicked: {
+                root.scheduleDraft = Model.addWindow(root.scheduleDraft, root.scheduleDay)
+                root.scheduleNonce = root.scheduleNonce + 1
+              }
+            }
+            Button {
+              text: "Save"
+              onClicked: root.saveSchedule()
             }
           }
 
