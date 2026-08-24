@@ -264,6 +264,15 @@ Panel {
                     onClicked: hearth.pushUpdate(modelData.id)
                   }
                 }
+                Text {
+                  visible: !!modelData.update_error
+                  text: modelData.update_error || ""
+                  color: root.urgent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  wrapMode: Text.WordWrap
+                  width: parent.width
+                }
               }
             }
           }

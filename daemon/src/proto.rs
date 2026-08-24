@@ -316,6 +316,8 @@ pub struct Device {
     pub tz: String,
     #[serde(default)]
     pub lock_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -360,6 +362,8 @@ pub struct Status {
     pub asks: Vec<TimeAsk>,
     #[serde(default)]
     pub mesh_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -586,6 +590,7 @@ impl Device {
             date_key: String::new(),
             tz: String::new(),
             lock_reason: None,
+            update_error: None,
         }
     }
 }
@@ -775,6 +780,7 @@ mod tests {
             date_key: "2026-08-24|07:00".into(),
             tz: "America/Chicago".into(),
             lock_reason: None,
+            update_error: None,
         }
     }
 

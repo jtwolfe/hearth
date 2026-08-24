@@ -30,6 +30,7 @@ struct App {
     overlay_hint_gen: u64,
     overlay_hints: lock::OverlayHintTx,
     update_in_flight: bool,
+    update_check_epoch: u64,
 }
 
 #[tokio::main]
@@ -84,6 +85,7 @@ async fn main() -> anyhow::Result<()> {
         overlay_hint_gen: 0,
         overlay_hints: lock::OverlayHintTx::start(),
         update_in_flight: false,
+        update_check_epoch: 0,
     }));
 
     let online_app = app.clone();
@@ -141,16 +143,25 @@ async fn main() -> anyhow::Result<()> {
         loop {
             interval.tick().await;
             // Not on the 1s/60s path — `omarchy-update-available` talks to the network.
-            let update_available = tokio::time::timeout(
+            let started_epoch = update_app.lock().await.update_check_epoch;
+            let Ok(Ok(available)) = tokio::time::timeout(
                 updates::CHECK_TIMEOUT,
                 tokio::task::spawn_blocking(updates::update_available),
             )
             .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(false);
+            else {
+                // Timeout or join error: keep the previous flag.
+                continue;
+            };
             let mut g = update_app.lock().await;
-            g.household.self_device.update_available = update_available;
+            if !updates::commit_available_check(
+                started_epoch,
+                g.update_check_epoch,
+                g.update_in_flight,
+            ) {
+                continue;
+            }
+            g.household.self_device.update_available = available;
             persist(&g.household);
         }
     });
@@ -731,7 +742,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         false
                     }
                     Wire::UpdateResult { ok, error } => {
-                        g.household.apply_update_result(&id, ok);
+                        g.household.apply_update_result(&id, ok, error.as_deref());
                         match (ok, error.as_deref()) {
                             (true, _) => info!(peer = %id, "update push ok"),
                             (false, Some(e)) => warn!(peer = %id, error = %e, "update push err"),
@@ -768,10 +779,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     let (ok, error) = run_apply_update().await;
                     let mesh = {
                         let mut g = app.lock().await;
-                        g.update_in_flight = false;
-                        if ok {
-                            g.household.self_device.update_available = false;
-                        }
+                        finish_local_apply(&mut g, ok, error.clone());
                         persist(&g.household);
                         g.mesh.clone()
                     };
@@ -892,6 +900,21 @@ async fn run_apply_update() -> (bool, Option<String>) {
     }
 }
 
+fn finish_local_apply(g: &mut App, ok: bool, error: Option<String>) {
+    g.update_in_flight = false;
+    g.update_check_epoch = g.update_check_epoch.wrapping_add(1);
+    if ok {
+        g.household.self_device.update_available = false;
+        g.household.self_device.update_error = None;
+    } else {
+        let msg = error
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "update failed".into());
+        g.household.self_device.update_error = Some(msg);
+    }
+}
+
 async fn handle_update_push(app: Arc<Mutex<App>>, id: String) -> RpcReply {
     let mut g = app.lock().await;
     let expired = expire_pairing(&mut g);
@@ -922,10 +945,7 @@ async fn handle_update_push(app: Arc<Mutex<App>>, id: String) -> RpcReply {
             }
             let (ok, error) = run_apply_update().await;
             let mut g = app.lock().await;
-            g.update_in_flight = false;
-            if ok {
-                g.household.self_device.update_available = false;
-            }
+            finish_local_apply(&mut g, ok, error.clone());
             persist(&g.household);
             if ok {
                 info!("update push ok");
