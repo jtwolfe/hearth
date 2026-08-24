@@ -1,0 +1,69 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            triple: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            triple: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: daemon
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+
+      - name: Build
+        run: cargo build --release --locked --bins
+
+      - name: Pack
+        working-directory: .
+        run: |
+          triple="${{ matrix.triple }}"
+          ver="${GITHUB_REF_NAME}"
+          if [[ "$ver" == refs/* || "$ver" == main ]]; then
+            ver="v0.0.0-dev"
+          fi
+          ver="${ver#v}"
+          stage="$(mktemp -d)"
+          install -m 0755 daemon/target/release/hearth daemon/target/release/hearthd "$stage/"
+          install -m 0644 systemd/hearthd.service "$stage/"
+          tar -C "$stage" -czf "hearth-${ver}-${triple}.tar.gz" hearth hearthd hearthd.service
+          sha256sum "hearth-${ver}-${triple}.tar.gz" | tee "hearth-${ver}-${triple}.tar.gz.sha256"
+          ls -lh hearth-*.tar.gz
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: hearth-${{ matrix.triple }}
+          path: |
+            hearth-*-${{ matrix.triple }}.tar.gz
+            hearth-*-${{ matrix.triple }}.tar.gz.sha256
+
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            hearth-*-${{ matrix.triple }}.tar.gz
+            hearth-*-${{ matrix.triple }}.tar.gz.sha256
+          generate_release_notes: true
+          draft: false

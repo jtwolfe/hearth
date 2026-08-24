@@ -2,9 +2,8 @@
 
 use crate::proto::{Wire, ALPN};
 use anyhow::Context;
-use iroh::endpoint::presets;
-use iroh::{Endpoint, EndpointAddr};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use iroh::endpoint::{presets, Endpoint};
+use iroh::EndpointAddr;
 
 pub struct Mesh {
     pub endpoint: Endpoint,
@@ -34,8 +33,8 @@ impl Mesh {
         let bytes = serde_json::to_vec(msg)?;
         send.write_all(&bytes).await?;
         send.finish()?;
-        let _ = recv.read_to_end(8).await;
-        conn.close(0u8.into(), b"ok");
+        let _ = recv.read_to_end(8 * 1024).await;
+        conn.close(0u32.into(), b"ok");
         Ok(())
     }
 

@@ -87,7 +87,7 @@ pub enum Wire {
     PairAck { endpoint_id: String, name: String },
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", rename_all = "snake_case")]
 pub enum Rpc {
     Status,
@@ -107,7 +107,7 @@ pub enum Rpc {
     },
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RpcReply {
     pub ok: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
