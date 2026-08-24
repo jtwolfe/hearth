@@ -48,6 +48,10 @@ enum Commands {
         #[command(subcommand)]
         action: PolicyCmd,
     },
+    Override {
+        #[command(subcommand)]
+        action: OverrideCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -66,6 +70,20 @@ enum PairCmd {
 #[derive(Subcommand)]
 enum UpdateCmd {
     Push { id: String },
+}
+
+#[derive(Subcommand)]
+enum OverrideCmd {
+    Generate {
+        id: String,
+        #[arg(long, default_value_t = 30)]
+        minutes: u32,
+        #[arg(long, default_value_t = 86400)]
+        ttl: u64,
+    },
+    Redeem {
+        code: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -110,6 +128,12 @@ async fn main() -> anyhow::Result<()> {
             action: PairCmd::Join { .. }
         }
     );
+    let print_override_id = match &cli.command {
+        Commands::Override {
+            action: OverrideCmd::Generate { id, .. },
+        } => Some(id.clone()),
+        _ => None,
+    };
 
     let rpc = match cli.command {
         Commands::Status => Rpc::Status,
@@ -169,6 +193,14 @@ async fn main() -> anyhow::Result<()> {
                 }
             }
         },
+        Commands::Override { action } => match action {
+            OverrideCmd::Generate { id, minutes, ttl } => Rpc::OverrideGenerate {
+                id,
+                minutes: Some(minutes),
+                ttl_secs: Some(ttl),
+            },
+            OverrideCmd::Redeem { code } => Rpc::OverrideRedeem { code },
+        },
     };
 
     if pair_join_ticket && !cli.json {
@@ -191,6 +223,19 @@ async fn main() -> anyhow::Result<()> {
             }
         } else if pair_join {
             println!("trusted?  run: hearth pair confirm");
+        } else if let Some(id) = print_override_id {
+            let code = status
+                .devices
+                .iter()
+                .find(|d| d.id == id || d.endpoint_id == id)
+                .and_then(|d| d.r#override.as_ref())
+                .map(|o| o.code.as_str())
+                .filter(|c| !c.is_empty());
+            if let Some(code) = code {
+                println!("{code}");
+            } else {
+                ipc::print_status(&status, false);
+            }
         } else {
             ipc::print_status(&status, false);
         }

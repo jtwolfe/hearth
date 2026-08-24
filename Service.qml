@@ -97,6 +97,13 @@ QtObject {
   function setLimit(id, minutes) { run(["policy", "set", id, "--limit", String(minutes)]) }
   function setBedtime(id, bedtime) { run(["policy", "set", id, "--bedtime", bedtime]) }
   function setSchedule(id, json) { run(["policy", "set", id, "--json", json]) }
+  function overrideGenerate(id) { run(["override", "generate", id]) }
+  function overrideRedeem(code) { run(["override", "redeem", code]) }
+  function copyText(text) {
+    if (!text) return
+    copyProcess.command = ["wl-copy", "--sensitive", "--", text]
+    copyProcess.running = true
+  }
 
   property Timer poll: Timer {
     interval: root.selfLocked || root.hintLocked ? 500 : 2000
@@ -143,6 +150,8 @@ QtObject {
       }
     }
   }
+
+  property Process copyProcess: Process {}
 
   property Process actionProcess: Process {
     stdout: StdioCollector {

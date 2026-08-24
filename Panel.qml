@@ -356,6 +356,36 @@ Panel {
                   wrapMode: Text.WordWrap
                   width: parent.width
                 }
+                Text {
+                  visible: !!Model.overrideLine(modelData)
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: Model.overrideLine(modelData)
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+                Text {
+                  visible: Model.overrideNeedsSync(modelData)
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: "will work once this system is online once"
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+                Row {
+                  spacing: Style.space(8)
+                  Button {
+                    visible: Model.overrideCanCopy(modelData)
+                    text: "Copy"
+                    onClicked: hearth.copyText(modelData.override.code)
+                  }
+                  Button {
+                    text: "New code"
+                    onClicked: hearth.overrideGenerate(modelData.id)
+                  }
+                }
               }
             }
           }
@@ -386,6 +416,31 @@ Panel {
               visible: !!self.paired
               text: "Ask for 30 more minutes"
               onClicked: hearth.askMore(30)
+            }
+            TextField {
+              id: childOverrideField
+              width: parent.width
+              placeholderText: "Override code"
+              echoMode: TextInput.Password
+              onAccepted: {
+                hearth.overrideRedeem(text)
+                text = ""
+              }
+            }
+            Button {
+              text: "Redeem"
+              onClicked: {
+                hearth.overrideRedeem(childOverrideField.text)
+                childOverrideField.text = ""
+              }
+            }
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "bypasses lock for " + Model.overrideMinutes(self) + " minutes"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
             }
             Button {
               visible: !self.paired && !root.pairingGuest

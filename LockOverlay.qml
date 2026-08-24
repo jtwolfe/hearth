@@ -23,6 +23,7 @@ PanelWindow {
   readonly property bool statusLocked: overlay.isChild && overlay.self && overlay.self.locked === true
   readonly property bool showLock: overlay.statusLocked || (overlay.isChild && !!(hearth && hearth.hintLocked))
   readonly property string reasonText: overlay.self.lock_reason || (hearth && hearth.hintReason) || "Locked by parent"
+  readonly property int bypassMinutes: Model.overrideMinutes(overlay.self)
   readonly property var anchorWindow: overlay.anchorItem && overlay.anchorItem.QsWindow ? overlay.anchorItem.QsWindow.window : null
 
   screen: overlay.anchorWindow ? overlay.anchorWindow.screen : null
@@ -100,23 +101,49 @@ PanelWindow {
       }
 
       TextField {
+        id: codeField
         width: parent.width
         placeholderText: "Override code"
         echoMode: TextInput.Password
-        enabled: false
+        onAccepted: overlay.redeem()
+      }
+
+      Button {
+        width: parent.width
+        text: "Unlock"
+        onClicked: overlay.redeem()
+      }
+
+      Text {
+        width: parent.width
+        horizontalAlignment: Text.AlignHCenter
+        wrapMode: Text.WordWrap
+        text: "bypasses lock for " + overlay.bypassMinutes + " minutes"
+        color: Qt.darker(Color.foreground, 1.55)
+        font.family: Style.font.family
+        font.pixelSize: Style.font.caption
       }
     }
   }
 
   Keys.onPressed: function(event) {
+    if (codeField.activeFocus) return
     event.accepted = true
   }
 
   function focusCard() {
-    card.forceActiveFocus()
+    codeField.forceActiveFocus()
+  }
+
+  function redeem() {
+    var c = codeField.text
+    if (!c || !hearth) return
+    hearth.overrideRedeem(c)
+    codeField.text = ""
   }
 
   onShowLockChanged: {
     if (overlay.showLock) Qt.callLater(overlay.focusCard)
+    else codeField.text = ""
   }
 }

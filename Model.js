@@ -242,3 +242,50 @@ function hasAlert(status) {
   }
   return false
 }
+
+function hhmmFromIso(iso) {
+  if (!iso) return ""
+  var d = new Date(iso)
+  if (isNaN(d.getTime())) return ""
+  var h = d.getHours()
+  var m = d.getMinutes()
+  return (h < 10 ? "0" : "") + h + ":" + (m < 10 ? "0" : "") + m
+}
+
+function overrideExpired(o) {
+  if (!o || !o.expires_at) return false
+  var t = Date.parse(o.expires_at)
+  return !isNaN(t) && t <= Date.now()
+}
+
+function overrideLine(device) {
+  var o = device && device.override
+  if (!o) return ""
+  if (o.used) {
+    var at = hhmmFromIso(o.used_at)
+    return at ? "Used at " + at : "Used"
+  }
+  if (overrideExpired(o)) return "Expired"
+  if (!o.code) return ""
+  var mins = o.minutes || 30
+  var until = hhmmFromIso(o.expires_at)
+  var line = "Override  " + o.code + "  ·  " + mins + "m"
+  if (until) line += "  ·  until " + until
+  return line
+}
+
+function overrideCanCopy(device) {
+  var o = device && device.override
+  return !!(o && o.code && !o.used && !overrideExpired(o))
+}
+
+function overrideNeedsSync(device) {
+  var o = device && device.override
+  if (!o || !o.code || o.used || o.acked) return false
+  return !overrideExpired(o)
+}
+
+function overrideMinutes(device) {
+  var o = device && device.override
+  return (o && o.minutes) ? o.minutes : 30
+}

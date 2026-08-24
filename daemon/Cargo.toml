@@ -30,3 +30,5 @@ rand = "0.8"
 chrono = { version = "0.4", features = ["clock", "serde"] }
 directories = "5"
 socket2 = "0.6"
+sha2 = "0.11.0"
+subtle = "2.6.1"
