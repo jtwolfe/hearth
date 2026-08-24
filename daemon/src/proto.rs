@@ -698,10 +698,22 @@ impl Device {
     }
 }
 
-/// Set extra only when the frame's date_key equals the local DateKey.
+/// Calendar date from `"YYYY-MM-DD|HH:MM"` (wake suffix ignored).
+pub fn date_key_date_part(raw: &str) -> &str {
+    raw.split('|').next().unwrap_or(raw)
+}
+
+/// Extra/asks/grants key on the calendar date, not the wake suffix.
+pub fn same_schedule_date(a: &str, b: &str) -> bool {
+    let a = date_key_date_part(a);
+    let b = date_key_date_part(b);
+    !a.is_empty() && !b.is_empty() && a == b
+}
+
+/// Set extra only when the frame's date matches the local DateKey date part.
 /// Do not `max`/`+=` with local — yesterday's extra must not become today's.
 pub fn apply_extra_for_date(device: &mut Device, date_key: &str, extra_minutes: u32) -> bool {
-    if date_key == device.date_key {
+    if same_schedule_date(date_key, &device.date_key) {
         device.extra_minutes = extra_minutes;
         true
     } else {
@@ -747,7 +759,15 @@ pub fn merge_child_telemetry(
     mut outbox: Option<&mut Outbox>,
     telem: &Telemetry,
 ) {
-    if peer.date_key != telem.date_key {
+    if peer.date_key.is_empty() {
+        // First key after migrate / empty: adopt, do not zero extra.
+        peer.date_key = telem.date_key.clone();
+        if let Some(ob) = outbox.as_mut() {
+            if let Some(auth) = &mut ob.authority {
+                auth.date_key = telem.date_key.clone();
+            }
+        }
+    } else if !same_schedule_date(&peer.date_key, &telem.date_key) {
         peer.date_key = telem.date_key.clone();
         peer.extra_minutes = 0;
         let from = peer.id.clone();
@@ -756,6 +776,14 @@ pub fn merge_child_telemetry(
             ob.grants.clear();
             if let Some(auth) = &mut ob.authority {
                 auth.extra_minutes = 0;
+                auth.date_key = telem.date_key.clone();
+            }
+        }
+    } else if peer.date_key != telem.date_key {
+        // Same calendar date, wake suffix changed — keep extra.
+        peer.date_key = telem.date_key.clone();
+        if let Some(ob) = outbox.as_mut() {
+            if let Some(auth) = &mut ob.authority {
                 auth.date_key = telem.date_key.clone();
             }
         }
@@ -787,7 +815,10 @@ pub fn merge_child_telemetry(
         let Some(granted) = a.granted_extra else {
             return true;
         };
-        let same_day = a.date_key.as_deref() == Some(telem.date_key.as_str());
+        let same_day = a
+            .date_key
+            .as_deref()
+            .is_some_and(|k| same_schedule_date(k, &telem.date_key));
         let drop = same_day && telem.extra_minutes >= granted;
         if drop {
             dismissed.push(a.id.clone());
@@ -799,7 +830,8 @@ pub fn merge_child_telemetry(
             if let Some(id) = &g.ask_id {
                 !dismissed.iter().any(|d| d == id)
             } else {
-                !(g.date_key == telem.date_key && telem.extra_minutes >= g.extra_minutes)
+                !(same_schedule_date(&g.date_key, &telem.date_key)
+                    && telem.extra_minutes >= g.extra_minutes)
             }
         });
     }
@@ -909,6 +941,15 @@ mod tests {
     }
 
     #[test]
+    fn extra_applies_when_wake_suffix_differs() {
+        let mut d = child_device();
+        d.date_key = "2026-08-24|08:00".into();
+        d.extra_minutes = 15;
+        assert!(apply_extra_for_date(&mut d, "2026-08-24|07:00", 45));
+        assert_eq!(d.extra_minutes, 45);
+    }
+
+    #[test]
     fn parent_ignores_child_authority_fields_on_telemetry() {
         let mut peer = child_device();
         peer.schedule_revision = 5;
@@ -966,6 +1007,75 @@ mod tests {
         assert!(asks.is_empty());
         assert_eq!(outbox.authority.unwrap().extra_minutes, 0);
         assert!(outbox.grants.is_empty());
+    }
+
+    #[test]
+    fn parent_wake_suffix_change_keeps_extra() {
+        let mut peer = child_device();
+        peer.extra_minutes = 30;
+        let mut asks = vec![TimeAsk {
+            id: "a1".into(),
+            from: peer.id.clone(),
+            from_name: "ada".into(),
+            minutes: 30,
+            granted_extra: Some(30),
+            date_key: Some("2026-08-24|07:00".into()),
+        }];
+        let mut outbox = Outbox {
+            authority: Some(Authority {
+                extra_minutes: 30,
+                date_key: peer.date_key.clone(),
+                ..Default::default()
+            }),
+            grants: vec![Grant {
+                ask_id: Some("a1".into()),
+                extra_minutes: 30,
+                date_key: peer.date_key.clone(),
+            }],
+            ..Default::default()
+        };
+        let mut telem = peer.telemetry();
+        telem.date_key = "2026-08-24|08:00".into();
+        telem.extra_minutes = 0;
+        merge_child_telemetry(&mut peer, &mut asks, Some(&mut outbox), &telem);
+        assert_eq!(peer.date_key, "2026-08-24|08:00");
+        assert_eq!(peer.extra_minutes, 30);
+        assert_eq!(asks.len(), 1);
+        assert_eq!(outbox.authority.as_ref().unwrap().extra_minutes, 30);
+        assert_eq!(outbox.authority.unwrap().date_key, "2026-08-24|08:00");
+        assert_eq!(outbox.grants.len(), 1);
+    }
+
+    #[test]
+    fn parent_empty_date_key_adopts_without_zeroing_extra() {
+        let mut peer = child_device();
+        peer.date_key.clear();
+        peer.extra_minutes = 30;
+        let mut asks = vec![TimeAsk {
+            id: "a1".into(),
+            from: peer.id.clone(),
+            from_name: "ada".into(),
+            minutes: 30,
+            granted_extra: Some(30),
+            date_key: Some("2026-08-24|07:00".into()),
+        }];
+        let mut outbox = Outbox {
+            authority: Some(Authority {
+                extra_minutes: 30,
+                date_key: String::new(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut telem = peer.telemetry();
+        telem.date_key = "2026-08-24|07:00".into();
+        telem.extra_minutes = 30;
+        merge_child_telemetry(&mut peer, &mut asks, Some(&mut outbox), &telem);
+        assert_eq!(peer.date_key, "2026-08-24|07:00");
+        assert_eq!(peer.extra_minutes, 30);
+        assert!(asks.is_empty());
+        assert_eq!(outbox.authority.as_ref().unwrap().extra_minutes, 30);
+        assert_eq!(outbox.authority.unwrap().date_key, "2026-08-24|07:00");
     }
 
     #[test]
