@@ -1,8 +1,8 @@
-use crate::hypr;
+use crate::hypr::Focus;
 use crate::store::Household;
 use chrono::{Datelike, Local, NaiveTime};
 
-pub fn tick(household: &mut Household) {
+pub fn tick(household: &mut Household, idle: bool, focus: Option<Focus>) {
     if !matches!(household.role, crate::proto::Role::Child) {
         return;
     }
@@ -17,10 +17,10 @@ pub fn tick(household: &mut Household) {
         household.self_device.app_title = None;
         return;
     }
-    if hypr::is_idle() {
+    if idle {
         return;
     }
-    if let Ok(focus) = hypr::active_window() {
+    if let Some(focus) = focus {
         household.self_device.app_class = focus.class;
         household.self_device.app_title = focus.title;
     }

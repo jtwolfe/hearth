@@ -1,5 +1,6 @@
 use crate::proto::{
-    ChatMessage, Device, Outbox, Pairing, PathKind, Role, Schedule, Status, TimeAsk, SCHEMA_V2,
+    apply_extra_for_date, Authority, ChatMessage, Device, Grant, Outbox, Pairing, PathKind, Role,
+    Schedule, Status, TimeAsk, Wire, SCHEMA_V2,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -95,6 +96,69 @@ impl Household {
         } else {
             self.peers.get_mut(id)
         }
+    }
+
+    /// Parent Grant: stamp the latest ask, coalesce outbox, return the wire frame.
+    pub fn grant_to_peer(&mut self, id: &str, minutes: u32) -> Option<Wire> {
+        let ask_id = self
+            .asks
+            .iter()
+            .rev()
+            .find(|a| a.from == id)
+            .map(|a| a.id.clone());
+        let (date_key, extra, auth) = {
+            let d = self.peer_mut(id)?;
+            d.extra_minutes = d.extra_minutes.saturating_add(minutes);
+            if !d.parent_lock {
+                d.locked = false;
+            }
+            (
+                d.date_key.clone(),
+                d.extra_minutes,
+                Authority::from_device(d),
+            )
+        };
+        if let Some(ref aid) = ask_id {
+            if let Some(ask) = self.asks.iter_mut().find(|a| a.id == *aid) {
+                ask.granted_extra = Some(extra);
+                ask.date_key = Some(date_key.clone());
+            }
+        }
+        let ob = self.outbox.entry(id.to_string()).or_default();
+        ob.grants.push(Grant {
+            ask_id: ask_id.clone(),
+            extra_minutes: extra,
+            date_key: date_key.clone(),
+        });
+        ob.replace_authority(auth);
+        Some(Wire::Grant {
+            ask_id,
+            extra_minutes: extra,
+            date_key,
+        })
+    }
+
+    /// Child inbound Grant. Drops queued asks. Returns ask_id to GrantAck when present.
+    pub fn apply_inbound_grant(
+        &mut self,
+        from: &str,
+        ask_id: Option<String>,
+        extra_minutes: u32,
+        date_key: &str,
+    ) -> Option<String> {
+        let applied = apply_extra_for_date(&mut self.self_device, date_key, extra_minutes);
+        if applied && !self.self_device.parent_lock {
+            self.self_device.locked = false;
+        }
+        if let Some(ob) = self.outbox.get_mut(from) {
+            ob.asks.clear();
+        }
+        ask_id
+    }
+
+    pub fn apply_inbound_lock(&mut self, locked: bool) {
+        self.self_device.parent_lock = locked;
+        self.self_device.locked = locked;
     }
 }
 
@@ -307,5 +371,74 @@ mod tests {
         let again = backup_v1_once(&path);
         assert!(again.is_ok());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn grant_to_peer_puts_ask_id_on_wire_and_outbox() {
+        let mut h = Household::new(Role::Parent, "p".into());
+        h.self_device.id = "parent".into();
+        let mut kid = h.self_device.clone();
+        kid.id = "child".into();
+        kid.role = Role::Child;
+        kid.date_key = "2026-08-24|07:00".into();
+        kid.extra_minutes = 0;
+        h.peers.insert("child".into(), kid);
+        h.asks.push(TimeAsk {
+            id: "ask-1".into(),
+            from: "child".into(),
+            from_name: "ada".into(),
+            minutes: 30,
+            granted_extra: None,
+            date_key: None,
+        });
+        let wire = h.grant_to_peer("child", 30).unwrap();
+        match wire {
+            Wire::Grant {
+                ask_id,
+                extra_minutes,
+                date_key,
+            } => {
+                assert_eq!(ask_id.as_deref(), Some("ask-1"));
+                assert_eq!(extra_minutes, 30);
+                assert_eq!(date_key, "2026-08-24|07:00");
+            }
+            other => panic!("expected Grant, got {other:?}"),
+        }
+        assert_eq!(h.asks[0].granted_extra, Some(30));
+        let ob = h.outbox.get("child").unwrap();
+        assert_eq!(ob.grants[0].ask_id.as_deref(), Some("ask-1"));
+        assert_eq!(h.peers.get("child").unwrap().extra_minutes, 30);
+    }
+
+    #[test]
+    fn inbound_grant_drops_outbox_asks_without_ask_id() {
+        let mut h = Household::new(Role::Child, "c".into());
+        h.self_device.date_key = "2026-08-24|07:00".into();
+        h.outbox
+            .entry("parent".into())
+            .or_default()
+            .asks
+            .push(TimeAsk {
+                id: "ask-1".into(),
+                from: h.self_device.id.clone(),
+                from_name: "c".into(),
+                minutes: 30,
+                granted_extra: None,
+                date_key: None,
+            });
+        let ack = h.apply_inbound_grant("parent", None, 30, "2026-08-24|07:00");
+        assert!(ack.is_none());
+        assert!(h.outbox.get("parent").unwrap().asks.is_empty());
+        assert_eq!(h.self_device.extra_minutes, 30);
+    }
+
+    #[test]
+    fn inbound_unlock_clears_locked() {
+        let mut h = Household::new(Role::Child, "c".into());
+        h.self_device.parent_lock = true;
+        h.self_device.locked = true;
+        h.apply_inbound_lock(false);
+        assert!(!h.self_device.parent_lock);
+        assert!(!h.self_device.locked);
     }
 }
