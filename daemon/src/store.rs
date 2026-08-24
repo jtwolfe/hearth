@@ -237,8 +237,35 @@ impl Household {
     }
 
     pub fn apply_inbound_lock(&mut self, locked: bool) {
-        self.self_device.parent_lock = locked;
-        self.self_device.locked = locked;
+        crate::lock::apply_parent_lock(&mut self.self_device, locked);
+    }
+
+    /// Parent lock/unlock of a peer (or child-local `hearth lock <self-id>`).
+    /// Remote peers get `Wire::Lock` + coalesced `outbox.authority`. Self never
+    /// enqueues Authority (parent → child only).
+    pub fn set_parent_lock(&mut self, id: &str, locked: bool) -> Option<Wire> {
+        let is_self = self.self_device.id == id;
+        let d = self.peer_mut(id)?;
+        if is_self {
+            crate::lock::apply_parent_lock(d, locked);
+            return None;
+        }
+        d.parent_lock = locked;
+        d.locked = locked;
+        d.lock_reason = if locked {
+            Some(crate::lock::REASON_PARENT.to_string())
+        } else {
+            None
+        };
+        let auth = Authority::from_device(d);
+        self.outbox
+            .entry(id.to_string())
+            .or_default()
+            .replace_authority(auth);
+        Some(Wire::Lock {
+            locked,
+            reason: if locked { Some("parent".into()) } else { None },
+        })
     }
 }
 
@@ -528,6 +555,63 @@ mod tests {
         h.apply_inbound_lock(false);
         assert!(!h.self_device.parent_lock);
         assert!(!h.self_device.locked);
+        assert!(h.self_device.lock_reason.is_none());
+        assert!(h.outbox.is_empty());
+    }
+
+    #[test]
+    fn lock_self_sets_parent_lock_without_outbox() {
+        let mut h = Household::new(Role::Child, "c".into());
+        h.self_device.id = "selfid".into();
+        h.self_device.endpoint_id = "selfid".into();
+        let wire = h.set_parent_lock("selfid", true);
+        assert!(wire.is_none());
+        assert!(h.self_device.parent_lock);
+        assert!(h.self_device.locked);
+        assert_eq!(
+            h.self_device.lock_reason.as_deref(),
+            Some(crate::lock::REASON_PARENT)
+        );
+        assert!(h.outbox.is_empty());
+        assert!(h.set_parent_lock("selfid", false).is_none());
+        assert!(!h.self_device.parent_lock);
+        assert!(!h.self_device.locked);
+        assert!(h.outbox.is_empty());
+    }
+
+    #[test]
+    fn lock_peer_writes_authority_and_wire() {
+        let mut h = Household::new(Role::Parent, "p".into());
+        h.self_device.id = "parent".into();
+        let mut kid = h.self_device.clone();
+        kid.id = "child".into();
+        kid.role = Role::Child;
+        h.peers.insert("child".into(), kid);
+        let wire = h.set_parent_lock("child", true).unwrap();
+        match wire {
+            Wire::Lock { locked, reason } => {
+                assert!(locked);
+                assert_eq!(reason.as_deref(), Some("parent"));
+            }
+            other => panic!("expected Lock, got {other:?}"),
+        }
+        let peer = h.peers.get("child").unwrap();
+        assert!(peer.parent_lock);
+        assert!(peer.locked);
+        let auth = h.outbox.get("child").unwrap().authority.as_ref().unwrap();
+        assert!(auth.parent_lock);
+        let unlock = h.set_parent_lock("child", false).unwrap();
+        assert!(matches!(unlock, Wire::Lock { locked: false, .. }));
+        assert!(!h.peers.get("child").unwrap().parent_lock);
+        assert!(
+            !h.outbox
+                .get("child")
+                .unwrap()
+                .authority
+                .as_ref()
+                .unwrap()
+                .parent_lock
+        );
     }
 
     #[test]

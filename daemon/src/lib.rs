@@ -1,6 +1,7 @@
 pub mod hypr;
 pub mod ipc;
 pub mod lan;
+pub mod lock;
 pub mod mesh;
 pub mod migrate;
 pub mod pairing;

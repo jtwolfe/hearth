@@ -47,6 +47,11 @@ Panel {
 
   Service { id: hearth }
 
+  LockOverlay {
+    hearth: hearth
+    anchorItem: button
+  }
+
   function close() {
     if (Date.now() < root.dismissArmedAt) return
     root.controller.hide()
@@ -73,6 +78,20 @@ Panel {
       root.armDismiss()
       Qt.callLater(function() { hearth.pairCreate() })
       root.open()
+    }
+    function applyLock(payloadJson): string {
+      hearth.applyLockPayload(payloadJson)
+      return "ok"
+    }
+    function lock(): string {
+      var id = (hearth.status.self && hearth.status.self.id) || (hearth.status.self && hearth.status.self.endpoint_id) || ""
+      if (id) hearth.lockDevice(id)
+      return "ok"
+    }
+    function unlock(): string {
+      var id = (hearth.status.self && hearth.status.self.id) || (hearth.status.self && hearth.status.self.endpoint_id) || ""
+      if (id) hearth.unlockDevice(id)
+      return "ok"
     }
   }
 
