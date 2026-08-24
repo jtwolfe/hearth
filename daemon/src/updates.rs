@@ -30,6 +30,13 @@ pub fn update_available() -> bool {
         .unwrap_or(false)
 }
 
+/// Whether a completed `update_available` check should write `self.update_available`.
+/// Timeout/join failure never calls this. Skip while apply is in flight, or if
+/// apply finished after this check started (`started_epoch != current_epoch`).
+pub fn commit_available_check(started_epoch: u64, current_epoch: u64, in_flight: bool) -> bool {
+    !in_flight && started_epoch == current_epoch
+}
+
 pub fn apply_update() -> anyhow::Result<String> {
     let out = Command::new(APPLY_BIN)
         .arg(APPLY_FLAG)
@@ -60,5 +67,12 @@ mod tests {
     #[test]
     fn check_every_is_thirty_minutes() {
         assert_eq!(CHECK_EVERY, Duration::from_secs(30 * 60));
+    }
+
+    #[test]
+    fn commit_available_check_skips_timeout_inflight_and_stale() {
+        assert!(commit_available_check(0, 0, false));
+        assert!(!commit_available_check(0, 0, true));
+        assert!(!commit_available_check(0, 1, false));
     }
 }

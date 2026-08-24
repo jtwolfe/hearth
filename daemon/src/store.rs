@@ -63,6 +63,7 @@ impl Household {
             date_key: String::new(),
             tz: String::new(),
             lock_reason: None,
+            update_error: None,
         };
         Self {
             schema: SCHEMA_V2,
@@ -94,7 +95,15 @@ impl Household {
             pairing,
             asks: self.asks.clone(),
             mesh_ready,
+            error: self.last_update_error(),
         }
+    }
+
+    fn last_update_error(&self) -> Option<String> {
+        self.peers
+            .values()
+            .find_map(|d| d.update_error.clone())
+            .or_else(|| self.self_device.update_error.clone())
     }
 
     pub fn expire_pairing(&mut self) -> bool {
@@ -274,21 +283,30 @@ impl Household {
         if self.self_device.id == id || self.self_device.endpoint_id == id {
             return Ok(UpdatePushPlan::ApplyLocal);
         }
-        if self.peers.contains_key(id) {
+        if let Some(d) = self.peers.get_mut(id) {
+            d.update_error = None;
             self.outbox.entry(id.to_string()).or_default().update_push = true;
             return Ok(UpdatePushPlan::Send(id.to_string()));
         }
         anyhow::bail!("unknown system")
     }
 
-    pub fn apply_update_result(&mut self, from: &str, ok: bool) {
+    pub fn apply_update_result(&mut self, from: &str, ok: bool, error: Option<&str>) {
         if let Some(ob) = self.outbox.get_mut(from) {
             ob.on_update_result();
         }
+        let Some(peer) = self.peers.get_mut(from) else {
+            return;
+        };
         if ok {
-            if let Some(peer) = self.peers.get_mut(from) {
-                peer.update_available = false;
-            }
+            peer.update_available = false;
+            peer.update_error = None;
+        } else {
+            let msg = error
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("update failed");
+            peer.update_error = Some(msg.to_string());
         }
     }
 }
@@ -667,9 +685,18 @@ mod tests {
             UpdatePushPlan::ApplyLocal
         ));
         assert!(h.push_update("nobody").is_err());
-        h.apply_update_result("child", true);
+        h.apply_update_result("child", false, Some("polkit"));
         assert!(!h.outbox.get("child").unwrap().update_push);
+        assert!(h.peers.get("child").unwrap().update_available);
+        assert_eq!(
+            h.peers.get("child").unwrap().update_error.as_deref(),
+            Some("polkit")
+        );
+        assert_eq!(h.status(true).error.as_deref(), Some("polkit"));
+        h.apply_update_result("child", true, None);
         assert!(!h.peers.get("child").unwrap().update_available);
+        assert!(h.peers.get("child").unwrap().update_error.is_none());
+        assert!(h.status(true).error.is_none());
     }
 
     #[test]

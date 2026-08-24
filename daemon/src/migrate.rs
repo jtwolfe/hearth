@@ -134,6 +134,7 @@ mod tests {
             date_key: String::new(),
             tz: String::new(),
             lock_reason: None,
+            update_error: None,
         }
     }
 
