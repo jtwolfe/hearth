@@ -688,10 +688,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         false
                     }
                     Wire::GrantAck { ask_id } => {
-                        g.household.asks.retain(|a| a.id != ask_id);
-                        if let Some(ob) = g.household.outbox.get_mut(&id) {
-                            ob.on_grant_ack(&ask_id);
-                        }
+                        g.household.apply_grant_ack(&id, &ask_id);
                         false
                     }
                     Wire::Deny { ask_id } => {

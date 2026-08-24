@@ -1,6 +1,7 @@
 use crate::proto::{
-    apply_authority, apply_extra_for_date, ask_expired, new_ask_id, Authority, ChatMessage, Device,
-    Grant, Outbox, Pairing, PathKind, Role, Schedule, Status, TimeAsk, Wire, SCHEMA_V2,
+    apply_authority, apply_extra_for_date, ask_expired, ask_id_expired, new_ask_id, Authority,
+    ChatMessage, Device, Grant, Outbox, Pairing, PathKind, Role, Schedule, Status, TimeAsk, Wire,
+    SCHEMA_V2,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -263,6 +264,8 @@ impl Household {
     }
 
     /// Parent inbound Ask: one pending per child. Returns true when `ask_id` is new (notify).
+    /// Same id already pending is a no-op (keeps `granted_extra`). Ack'd/Denied ids stay
+    /// closed until the 30m TTL so a flushed Ask cannot resurrect the card.
     pub fn ingest_ask(
         &mut self,
         from: &str,
@@ -270,8 +273,23 @@ impl Household {
         minutes: u32,
         from_name: String,
     ) -> bool {
-        let is_new = !self.asks.iter().any(|a| a.id == ask_id);
+        if ask_id_expired(&ask_id, chrono::Utc::now()) {
+            return false;
+        }
+        if self
+            .outbox
+            .get(from)
+            .is_some_and(|ob| ob.ask_is_closed(&ask_id))
+        {
+            return false;
+        }
+        if self.asks.iter().any(|a| a.id == ask_id) {
+            return false;
+        }
         self.asks.retain(|a| a.from != from);
+        if let Some(ob) = self.outbox.get_mut(from) {
+            ob.denied_ask_id = None;
+        }
         let mut ask = TimeAsk::new(ask_id, from.to_string(), from_name, minutes);
         if let Some(peer) = self.peers.get(from) {
             if !peer.date_key.is_empty() {
@@ -279,7 +297,13 @@ impl Household {
             }
         }
         self.asks.push(ask);
-        is_new
+        true
+    }
+
+    pub fn apply_grant_ack(&mut self, from: &str, ask_id: &str) {
+        self.asks.retain(|a| a.id != ask_id);
+        let ob = self.outbox.entry(from.to_string()).or_default();
+        ob.on_grant_ack(ask_id);
     }
 
     pub fn deny_ask(&mut self, ask_id: &str) -> anyhow::Result<(String, Wire)> {
@@ -290,9 +314,10 @@ impl Household {
             .map(|a| a.from.clone())
             .ok_or_else(|| anyhow::anyhow!("unknown ask"))?;
         self.asks.retain(|a| a.id != ask_id);
-        if let Some(ob) = self.outbox.get_mut(&from) {
-            ob.grants.retain(|g| g.ask_id.as_deref() != Some(ask_id));
-        }
+        let ob = self.outbox.entry(from.clone()).or_default();
+        ob.grants.retain(|g| g.ask_id.as_deref() != Some(ask_id));
+        ob.denied_ask_id = Some(ask_id.to_string());
+        ob.close_ask(ask_id);
         Ok((
             from,
             Wire::Deny {
@@ -360,6 +385,17 @@ impl Household {
             let n = ob.asks.len();
             ob.asks.retain(|a| !ask_expired(a, now));
             changed |= ob.asks.len() != n;
+            let n = ob.closed_asks.len();
+            ob.closed_asks.retain(|id| !ask_id_expired(id, now));
+            changed |= ob.closed_asks.len() != n;
+            if ob
+                .denied_ask_id
+                .as_ref()
+                .is_some_and(|id| ask_id_expired(id, now))
+            {
+                ob.denied_ask_id = None;
+                changed = true;
+            }
         }
         changed
     }
@@ -842,6 +878,123 @@ mod tests {
         assert_eq!(peer, "child");
         assert!(matches!(wire, Wire::Deny { ask_id } if ask_id == "ask-1"));
         assert!(h.asks.is_empty());
+        let ob = h.outbox.get("child").unwrap();
+        assert_eq!(ob.denied_ask_id.as_deref(), Some("ask-1"));
+        assert!(ob.ask_is_closed("ask-1"));
+        assert!(ob
+            .frames()
+            .iter()
+            .any(|w| matches!(w, Wire::Deny { ask_id } if ask_id == "ask-1")));
+    }
+
+    fn parent_with_child() -> Household {
+        let mut h = Household::new(Role::Parent, "p".into());
+        h.self_device.id = "parent".into();
+        let mut kid = h.self_device.clone();
+        kid.id = "child".into();
+        kid.role = Role::Child;
+        kid.name = "ada".into();
+        kid.date_key = "2026-08-24|07:00".into();
+        kid.extra_minutes = 0;
+        h.peers.insert("child".into(), kid);
+        h
+    }
+
+    fn fresh_ask_id(tag: &str) -> String {
+        format!("ask-{}-{tag}", chrono::Utc::now().timestamp_millis())
+    }
+
+    #[test]
+    fn ingest_same_ask_id_keeps_granted_extra_and_echo_still_dismisses() {
+        let mut h = parent_with_child();
+        let id = fresh_ask_id("0001");
+        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        h.grant_to_peer("child", 30, Some(id.clone())).unwrap();
+        assert_eq!(h.asks[0].granted_extra, Some(30));
+        assert!(!h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert_eq!(h.asks.len(), 1);
+        assert_eq!(h.asks[0].granted_extra, Some(30));
+        assert_eq!(h.asks[0].date_key.as_deref(), Some("2026-08-24|07:00"));
+
+        let mut telem = h.peers.get("child").unwrap().telemetry();
+        telem.extra_minutes = 30;
+        telem.date_key = "2026-08-24|07:00".into();
+        let mut peer = h.peers.get("child").unwrap().clone();
+        let mut asks = std::mem::take(&mut h.asks);
+        let mut ob = h.outbox.remove("child").unwrap_or_default();
+        crate::proto::merge_child_telemetry(&mut peer, &mut asks, Some(&mut ob), &telem);
+        h.peers.insert("child".into(), peer);
+        h.asks = asks;
+        h.outbox.insert("child".into(), ob);
+        assert!(h.asks.is_empty(), "echo must still dismiss after replay");
+        assert!(h.outbox.get("child").unwrap().ask_is_closed(&id));
+        assert!(!h.ingest_ask("child", id, 30, "ada".into()));
+        assert!(h.asks.is_empty());
+    }
+
+    #[test]
+    fn ingest_after_grant_ack_does_not_resurrect() {
+        let mut h = parent_with_child();
+        let id = fresh_ask_id("0001");
+        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        h.grant_to_peer("child", 30, Some(id.clone())).unwrap();
+        h.apply_grant_ack("child", &id);
+        assert!(h.asks.is_empty());
+        assert!(!h.ingest_ask("child", id, 30, "ada".into()));
+        assert!(h.asks.is_empty());
+    }
+
+    #[test]
+    fn ingest_after_deny_does_not_resurrect() {
+        let mut h = parent_with_child();
+        let id = fresh_ask_id("0001");
+        let id2 = fresh_ask_id("0002");
+        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        h.deny_ask(&id).unwrap();
+        assert!(h.asks.is_empty());
+        assert!(!h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert!(h.asks.is_empty());
+        assert_eq!(
+            h.outbox.get("child").unwrap().denied_ask_id.as_deref(),
+            Some(id.as_str())
+        );
+        assert!(h.ingest_ask("child", id2.clone(), 15, "ada".into()));
+        assert_eq!(h.asks[0].id, id2);
+        assert!(h.outbox.get("child").unwrap().denied_ask_id.is_none());
+    }
+
+    #[test]
+    fn deny_outbox_survives_reconnect_and_child_still_applies() {
+        let mut parent = parent_with_child();
+        let id = fresh_ask_id("0001");
+        parent.ingest_ask("child", id.clone(), 30, "ada".into());
+        parent.deny_ask(&id).unwrap();
+        let frames = parent.outbox.get("child").unwrap().frames();
+        assert!(frames
+            .iter()
+            .any(|w| matches!(w, Wire::Deny { ask_id } if *ask_id == id)));
+        assert!(
+            !parent.ingest_ask("child", id.clone(), 30, "ada".into()),
+            "flushed Ask after Deny must not recreate the card"
+        );
+        assert!(parent.asks.is_empty());
+
+        let mut child = Household::new(Role::Child, "c".into());
+        child
+            .outbox
+            .entry("parent".into())
+            .or_default()
+            .asks
+            .push(TimeAsk {
+                id: id.clone(),
+                from: child.self_device.id.clone(),
+                from_name: "c".into(),
+                minutes: 30,
+                granted_extra: None,
+                date_key: None,
+            });
+        assert!(child.apply_inbound_deny("parent", &id));
+        assert!(child.outbox.get("parent").unwrap().asks.is_empty());
     }
 
     #[test]
