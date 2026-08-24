@@ -98,6 +98,20 @@ pub fn rekey(household: &mut Household, endpoint_id: &str) {
         messages.entry(new_key).or_default().extend(thread);
     }
     household.messages = messages;
+
+    let old_seen = std::mem::take(&mut household.seen_message_ids);
+    let mut seen: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (key, ids) in old_seen {
+        if dropped.contains(&key) {
+            continue;
+        }
+        let new_key = rename.get(&key).cloned().unwrap_or(key);
+        let dest = seen.entry(new_key).or_default();
+        for id in ids {
+            crate::proto::remember_message_id(dest, &id);
+        }
+    }
+    household.seen_message_ids = seen;
 }
 
 #[cfg(test)]
@@ -261,6 +275,8 @@ mod tests {
                 read: false,
             }],
         );
+        h.seen_message_ids
+            .insert("kid-host".into(), vec!["m1".into(), "m-dropped".into()]);
 
         apply_bound_id(&mut h, &endpoint_id);
 
@@ -274,6 +290,11 @@ mod tests {
         let msgs = h.messages.get(&kid_eid).expect("messages rekeyed");
         assert_eq!(msgs[0].from, endpoint_id);
         assert_eq!(msgs[0].to, kid_eid);
+        let seen = h
+            .seen_message_ids
+            .get(&kid_eid)
+            .expect("seen message ids rekeyed");
+        assert_eq!(seen, &["m1".to_string(), "m-dropped".to_string()]);
 
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -314,6 +335,8 @@ mod tests {
                 read: false,
             }],
         );
+        h.seen_message_ids
+            .insert(old_eid.clone(), vec!["m-ghost".into()]);
 
         // Production order: apply_bound_id without clobbering self.endpoint_id first.
         apply_bound_id(&mut h, &new_id);
@@ -327,6 +350,10 @@ mod tests {
         assert!(
             h.messages.get(&old_eid).is_none(),
             "ghost message thread must be dropped"
+        );
+        assert!(
+            h.seen_message_ids.get(&old_eid).is_none(),
+            "ghost seen ids must be dropped"
         );
     }
 }

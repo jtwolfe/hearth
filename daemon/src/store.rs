@@ -21,6 +21,9 @@ pub struct Household {
     pub asks: Vec<TimeAsk>,
     #[serde(default)]
     pub messages: BTreeMap<String, Vec<ChatMessage>>,
+    /// Per-peer ingested ids (incl. drop-oldest'd). Replay after the 50-window is Duplicate.
+    #[serde(default)]
+    pub seen_message_ids: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub outbox: BTreeMap<String, Outbox>,
     #[serde(default)]
@@ -69,6 +72,7 @@ impl Household {
             peers: BTreeMap::new(),
             asks: Vec::new(),
             messages: BTreeMap::new(),
+            seen_message_ids: BTreeMap::new(),
             outbox: BTreeMap::new(),
             pairing: None,
         }
@@ -631,10 +635,22 @@ impl Household {
         if !crate::proto::message_allowed(&self.role, &peer_role) {
             return IngestMessage::Rejected;
         }
-        let thread = self.messages.entry(from.to_string()).or_default();
-        if thread.iter().any(|m| m.id == id) {
+        let already = self
+            .seen_message_ids
+            .get(from)
+            .is_some_and(|s| crate::proto::message_id_seen(s, &id))
+            || self
+                .messages
+                .get(from)
+                .is_some_and(|t| t.iter().any(|m| m.id == id));
+        if already {
             return IngestMessage::Duplicate;
         }
+        crate::proto::remember_message_id(
+            self.seen_message_ids.entry(from.to_string()).or_default(),
+            &id,
+        );
+        let thread = self.messages.entry(from.to_string()).or_default();
         let body = crate::proto::truncate_inbound_body(&body);
         let ts = if ts.is_empty() {
             crate::proto::utc_rfc3339()
@@ -1635,6 +1651,62 @@ mod tests {
         assert_eq!(thread.len(), 50);
         assert_eq!(thread[0].body, "m1");
         assert_eq!(thread[49].body, "m50");
+    }
+
+    #[test]
+    fn ingest_replay_after_thread_slide_is_duplicate() {
+        let mut h = child_with_parent();
+        assert_eq!(
+            h.ingest_message("parent", "m0".into(), "zero".into(), String::new()),
+            IngestMessage::New {
+                body: "zero".into()
+            }
+        );
+        for i in 1..=50 {
+            assert!(matches!(
+                h.ingest_message("parent", format!("m{i}"), format!("b{i}"), String::new()),
+                IngestMessage::New { .. }
+            ));
+        }
+        let ids: Vec<String> = h
+            .messages
+            .get("parent")
+            .unwrap()
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(ids.first().map(String::as_str), Some("m1"));
+        assert_eq!(ids.last().map(String::as_str), Some("m50"));
+        assert_eq!(ids.len(), 50);
+        let unread_before = h.unread_count();
+        assert_eq!(
+            h.ingest_message("parent", "m0".into(), "zero".into(), String::new()),
+            IngestMessage::Duplicate
+        );
+        assert_eq!(h.unread_count(), unread_before);
+        let ids: Vec<String> = h
+            .messages
+            .get("parent")
+            .unwrap()
+            .iter()
+            .map(|m| m.id.clone())
+            .collect();
+        assert_eq!(ids, (1..=50).map(|i| format!("m{i}")).collect::<Vec<_>>());
+        assert!(h
+            .seen_message_ids
+            .get("parent")
+            .unwrap()
+            .iter()
+            .any(|id| id == "m0"));
+        let dir = test_dir();
+        let path = dir.join("household.json");
+        save(&path, &h).unwrap();
+        let mut loaded = load(&path).unwrap();
+        assert_eq!(
+            loaded.ingest_message("parent", "m0".into(), "zero".into(), String::new()),
+            IngestMessage::Duplicate
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -453,6 +453,8 @@ pub struct ChatMessage {
 
 pub const MAX_MESSAGE_CHARS: usize = 280;
 pub const MAX_THREAD: usize = 50;
+/// Ingested ids kept after drop-oldest so outbox replay is Duplicate, not New.
+pub const MAX_SEEN_MESSAGE_IDS: usize = 256;
 
 /// `msg-{unix_ms}-{rand}`.
 pub fn new_msg_id() -> String {
@@ -507,6 +509,21 @@ pub fn push_thread(thread: &mut Vec<ChatMessage>, msg: ChatMessage) {
     if thread.len() > MAX_THREAD {
         let extra = thread.len() - MAX_THREAD;
         thread.drain(..extra);
+    }
+}
+
+pub fn message_id_seen(seen: &[String], id: &str) -> bool {
+    seen.iter().any(|x| x == id)
+}
+
+pub fn remember_message_id(seen: &mut Vec<String>, id: &str) {
+    if message_id_seen(seen, id) {
+        return;
+    }
+    seen.push(id.to_string());
+    if seen.len() > MAX_SEEN_MESSAGE_IDS {
+        let extra = seen.len() - MAX_SEEN_MESSAGE_IDS;
+        seen.drain(..extra);
     }
 }
 
@@ -1612,6 +1629,21 @@ mod tests {
         assert_eq!(thread.len(), MAX_THREAD);
         assert_eq!(thread[0].id, "m1");
         assert_eq!(thread.last().unwrap().id, "m-new");
+    }
+
+    #[test]
+    fn remember_message_id_is_bounded_fifo() {
+        let mut seen = Vec::new();
+        remember_message_id(&mut seen, "m0");
+        remember_message_id(&mut seen, "m0");
+        assert_eq!(seen, vec!["m0".to_string()]);
+        for i in 1..=MAX_SEEN_MESSAGE_IDS {
+            remember_message_id(&mut seen, &format!("m{i}"));
+        }
+        assert_eq!(seen.len(), MAX_SEEN_MESSAGE_IDS);
+        assert!(!message_id_seen(&seen, "m0"));
+        assert!(message_id_seen(&seen, "m1"));
+        assert!(message_id_seen(&seen, &format!("m{MAX_SEEN_MESSAGE_IDS}")));
     }
 
     #[test]
