@@ -51,6 +51,88 @@ pub fn display_code(code: &str) -> String {
     }
 }
 
+/// BIP39 24-word encoding of a 32-byte Iroh endpoint id. Empty if `id` is not 64 hex.
+pub fn endpoint_words(id: &str) -> Vec<String> {
+    let Some(bytes) = endpoint_bytes(id) else {
+        return Vec::new();
+    };
+    match bip39::Mnemonic::from_entropy(&bytes) {
+        Ok(m) => m.to_string().split_whitespace().map(|s| s.to_string()).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+fn endpoint_bytes(id: &str) -> Option<[u8; 32]> {
+    let s = id.trim();
+    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(out)
+}
+
+fn bytes_to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Normalize pasted BIP39 (spaces, commas, numbered lists).
+pub fn normalize_words(input: &str) -> String {
+    let mut s = input.trim().to_string();
+    if (s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')) {
+        s = s[1..s.len() - 1].trim().to_string();
+    }
+    let mut words = Vec::new();
+    for tok in s.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '|' | '/' | '\\')) {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == ')') {
+            continue;
+        }
+        let t = t
+            .trim_start_matches(|c: char| c.is_ascii_digit())
+            .trim_start_matches(['.', ')', ':', '-'])
+            .trim();
+        if t.is_empty() {
+            continue;
+        }
+        if t.chars().all(|c| c.is_ascii_alphabetic()) {
+            words.push(t.to_lowercase());
+        }
+    }
+    words.join(" ")
+}
+
+/// Decode 24 BIP39 English words to a 64-char hex endpoint id.
+pub fn words_to_endpoint_id(input: &str) -> anyhow::Result<String> {
+    let phrase = normalize_words(input);
+    let n = phrase.split_whitespace().count();
+    if n != 24 {
+        bail!("need 24 words, got {n}");
+    }
+    let m = bip39::Mnemonic::parse_normalized(&phrase)
+        .map_err(|e| anyhow::anyhow!("invalid word list: {e}"))?;
+    let ent = m.to_entropy();
+    if ent.len() != 32 {
+        bail!("word list must encode a 32-byte id");
+    }
+    Ok(bytes_to_hex(&ent))
+}
+
+/// Build a ticket from 24 words + the 6-character session code.
+pub fn ticket_from_words(words: &str, code: &str) -> anyhow::Result<String> {
+    let endpoint_id = words_to_endpoint_id(words)?;
+    let code = normalize_code(code);
+    if code.len() != 6 {
+        bail!("session code must be 6 characters");
+    }
+    Ok(ticket(&endpoint_id, &code))
+}
+
 pub fn ticket(endpoint_id: &str, code: &str) -> String {
     format!(
         "hearth1:{endpoint_id}:{}",
@@ -94,7 +176,7 @@ pub fn parse_join(s: &str) -> anyhow::Result<JoinInput> {
     }
     let code = normalize_code(s);
     if code.len() != 6 {
-        bail!("code must be 6 characters or a hearth1: ticket");
+        bail!("need a 6-character session code, a hearth1: ticket, or 24 words plus --code");
     }
     Ok(JoinInput::Code(code))
 }
@@ -147,6 +229,7 @@ pub fn mint(self_id: &str) -> Pairing {
         guest_name: None,
         expires_at: expires_at_rfc3339(),
         qr: Vec::new(),
+        words: Vec::new(),
     }
 }
 
@@ -163,6 +246,9 @@ pub fn is_expired(p: &Pairing) -> bool {
 pub fn with_qr(mut p: Pairing) -> Pairing {
     if p.qr.is_empty() && !p.ticket.is_empty() {
         p.qr = qr_rows(&p.ticket);
+    }
+    if p.words.is_empty() {
+        p.words = endpoint_words(&p.host_id);
     }
     p
 }
@@ -343,6 +429,26 @@ mod tests {
     }
 
     #[test]
+    fn words_roundtrip_32_byte_endpoint() {
+        let id = "e40273ba839b8e8570bed0e337d3aafc75aab0af6a09eab75556c4c9c97906f8";
+        let words = endpoint_words(id);
+        assert_eq!(words.len(), 24);
+        let back = words_to_endpoint_id(&words.join(" ")).unwrap();
+        assert_eq!(back, id);
+        let numbered = words
+            .iter()
+            .enumerate()
+            .map(|(i, w)| format!("{}. {w}", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(words_to_endpoint_id(&numbered).unwrap(), id);
+        let t = ticket_from_words(&words.join(" "), "8P4-H7V").unwrap();
+        assert_eq!(t, ticket(id, "8P4-H7V"));
+        assert!(endpoint_words("abcdeff012").is_empty());
+        assert!(words_to_endpoint_id("not enough words").is_err());
+    }
+
+    #[test]
     fn qr_rows_are_one_zero_square() {
         let t = ticket("abcdeff012", "K7M-P2Q");
         let rows = qr_rows(&t);
@@ -410,9 +516,11 @@ mod tests {
         store::save(&path, &h).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
         assert!(!raw.contains("\"qr\""), "qr must not be persisted: {raw}");
+        assert!(!raw.contains("\"words\""), "words must not be persisted: {raw}");
         let loaded = store::load(&path).unwrap();
         let stored = loaded.pairing.as_ref().unwrap();
         assert!(stored.qr.is_empty());
+        assert!(stored.words.is_empty());
         assert!(!stored.code.is_empty());
         let st = loaded.status(true);
         let shown = st.pairing.unwrap();

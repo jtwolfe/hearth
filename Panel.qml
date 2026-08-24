@@ -18,6 +18,9 @@ Panel {
   property int phraseIndex: 0
   property bool cursorActive: false
   property string joinCode: ""
+  property string joinWords: ""
+  property string joinTicket: ""
+  property bool pairDetails: false
   property string screen: "home"
   property double dismissArmedAt: 0
   property string scheduleDeviceId: ""
@@ -76,8 +79,10 @@ Panel {
   }
 
   function armDismiss() {
-    root.dismissArmedAt = Date.now() + 250
+    root.dismissArmedAt = Date.now() + 800
   }
+
+  readonly property var pairingWords: (root.pairing && root.pairing.words) || []
 
   function openSchedule(device) {
     root.armDismiss()
@@ -158,6 +163,7 @@ Panel {
     function toggle() { root.toggle() }
     function refresh() { hearth.refresh() }
     function pair() {
+      root.pairDetails = false
       root.armDismiss()
       Qt.callLater(function() { hearth.pairCreate() })
       root.open()
@@ -223,6 +229,7 @@ Panel {
       onCloseRequested: root.close()
       onTextKey: function(t) {
         if (t === "p" || t === "P") {
+          root.pairDetails = false
           root.armDismiss()
           Qt.callLater(function() { hearth.pairCreate() })
         } else if (t === "r" || t === "R") hearth.refresh()
@@ -260,7 +267,7 @@ Panel {
           }
 
           Repeater {
-            model: root.isParent ? (hearth.status.asks || []) : []
+            model: root.isParent && !root.pairingHost && !root.pairingGuest ? (hearth.status.asks || []) : []
             delegate: Rectangle {
               width: column.width
               implicitHeight: askCol.implicitHeight + Style.space(16)
@@ -297,7 +304,7 @@ Panel {
           }
 
           Repeater {
-            model: root.screen === "home" && root.isParent ? root.kids : []
+            model: root.screen === "home" && root.isParent && !root.pairingHost ? root.kids : []
             delegate: Item {
               width: column.width
               implicitHeight: kidCol.implicitHeight + Style.space(8)
@@ -433,6 +440,7 @@ Panel {
             visible: root.screen === "home" && root.isParent && !root.pairingHost
             text: "Pair a system"
             onClicked: {
+              root.pairDetails = false
               root.armDismiss()
               Qt.callLater(function() { hearth.pairCreate() })
             }
@@ -543,7 +551,7 @@ Panel {
             Text {
               width: parent.width
               wrapMode: Text.WordWrap
-              text: "On the other system tap Join household, then scan the QR or paste the ticket. No ports to open."
+              text: "On the other system tap Join household, then type these words and the session code. No ports to open."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -557,9 +565,60 @@ Panel {
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
             }
+            Text {
+              text: (root.pairing && root.pairing.code) || "…"
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.heading
+            }
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "Session code"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Grid {
+              id: wordGrid
+              width: parent.width
+              columns: 4
+              rowSpacing: Style.space(4)
+              columnSpacing: Style.space(8)
+              Repeater {
+                model: root.pairingWords
+                Text {
+                  required property int index
+                  required property var modelData
+                  width: Math.max(Style.space(60), Math.floor((wordGrid.width - Style.space(24)) / 4))
+                  wrapMode: Text.NoWrap
+                  elide: Text.ElideRight
+                  text: (index + 1) + ". " + modelData
+                  color: root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
+              }
+            }
+            Text {
+              visible: root.pairingWords.length === 0 && !!(root.pairing && root.pairing.host_id)
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "Word list needs a full endpoint id — use More details."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            Button {
+              text: root.pairDetails ? "Hide details" : "More details"
+              onClicked: {
+                root.armDismiss()
+                root.pairDetails = !root.pairDetails
+              }
+            }
             Rectangle {
               id: qrCanvas
-              visible: root.qrSize > 0
+              visible: root.pairDetails && root.qrSize > 0
               readonly property int moduleSize: root.qrSize > 0
                 ? Math.max(2, Math.floor(Style.space(180) / root.qrSize))
                 : 0
@@ -584,16 +643,16 @@ Panel {
               }
             }
             Text {
-              visible: !!(root.pairing && root.pairing.ticket)
+              visible: root.pairDetails && !!(root.pairing && root.pairing.ticket)
               width: parent.width
               wrapMode: Text.WrapAnywhere
               text: (root.pairing && root.pairing.ticket) || ""
-              color: root.foreground
+              color: root.dim
               font.family: root.fontFamily
-              font.pixelSize: Style.font.bodySmall
+              font.pixelSize: Style.font.caption
             }
             Button {
-              visible: !!(root.pairing && root.pairing.ticket)
+              visible: root.pairDetails && !!(root.pairing && root.pairing.ticket)
               text: "Copy ticket"
               onClicked: hearth.copyText(root.pairing.ticket)
             }
@@ -615,6 +674,7 @@ Panel {
               text: "Cancel"
               onClicked: {
                 root.armDismiss()
+                root.pairDetails = false
                 hearth.pairCancel()
                 root.screen = "home"
               }
@@ -662,27 +722,54 @@ Panel {
             Text {
               width: parent.width
               wrapMode: Text.WordWrap
-              text: "Paste the ticket from the parent (starts with hearth1:). Scan the QR or Copy ticket there — do not type the short LAN code."
+              text: "Type the 24 words from the parent, then the session code."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
             }
+            TextArea {
+              id: wordsField
+              width: parent.width
+              wrapMode: TextEdit.Wrap
+              placeholderText: "word one two three …"
+              onTextChanged: root.joinWords = text
+            }
             TextField {
               id: codeField
               width: parent.width
-              placeholderText: "hearth1:…"
+              placeholderText: "Session code"
               onTextChanged: root.joinCode = text
             }
             Button {
               text: "Join household"
               onClicked: {
                 root.armDismiss()
-                hearth.pairJoin(String(root.joinCode || "").trim())
+                var ticket = String(root.joinTicket || "").trim()
+                var words = String(root.joinWords || "").trim()
+                var code = String(root.joinCode || "").trim()
+                if (ticket) hearth.pairJoin(ticket)
+                else hearth.pairJoinWords(words, code)
               }
             }
             Button {
+              text: root.pairDetails ? "Hide details" : "More details"
+              onClicked: {
+                root.armDismiss()
+                root.pairDetails = !root.pairDetails
+              }
+            }
+            TextField {
+              visible: root.pairDetails
+              width: parent.width
+              placeholderText: "hearth1:…"
+              onTextChanged: root.joinTicket = text
+            }
+            Button {
               text: "Back"
-              onClicked: root.screen = "home"
+              onClicked: {
+                root.pairDetails = false
+                root.screen = "home"
+              }
             }
           }
 

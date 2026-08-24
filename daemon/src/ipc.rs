@@ -56,6 +56,9 @@ pub fn print_status(status: &Status, json: bool) {
     println!("id      {}", status.self_device.endpoint_id);
     if let Some(p) = &status.pairing {
         println!("pairing  {}", p.code);
+        if !p.words.is_empty() {
+            println!("words    {}", p.words.join(" "));
+        }
         println!("ticket   {}", p.ticket);
         if let Some(g) = p.guest_id.as_deref().or(p.guest_endpoint.as_deref()) {
             let label = p

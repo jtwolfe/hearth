@@ -651,6 +651,9 @@ pub struct Pairing {
     /// Computed in `status()`, never persisted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub qr: Vec<String>,
+    /// BIP39 English 24-word encoding of `host_id`. Computed in `status()`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub words: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

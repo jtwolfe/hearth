@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "wolfe.hearth",
   "name": "Hearth",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "author": "Jim Wolfe",
   "license": "MIT",
   "description": "Household mesh: pair kids' systems over Iroh, screen time, lock overlay, messages, and push Omarchy updates from the bar.",
