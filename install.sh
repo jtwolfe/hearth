@@ -168,17 +168,25 @@ install_plugin() {
   fi
 
   local dest="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
-  mkdir -p "$dest"
   echo "→ installing plugin $PLUGIN_ID into $dest"
-  # Copy only the Omarchy plugin contract (not daemon/ or .git).
-  local f
+  # Stage then replace the plugin dir so the shell sees one change, not one
+  # reload per file (that flicker made the bar look like it crashed).
+  local tmp stage f
+  tmp="$(mktemp -d)"
+  stage="$tmp/$PLUGIN_ID"
+  mkdir -p "$stage"
   for f in manifest.json Panel.qml HearthIcon.qml Model.js Service.qml LockOverlay.qml; do
     if [[ ! -f "$HERE/$f" ]]; then
+      rm -rf "$tmp"
       echo "missing plugin file: $HERE/$f" >&2
       exit 1
     fi
-    install -m 0644 "$HERE/$f" "$dest/"
+    install -m 0644 "$HERE/$f" "$stage/"
   done
+  mkdir -p "$(dirname "$dest")"
+  rm -rf "$dest"
+  mv "$stage" "$dest"
+  rm -rf "$tmp"
 
   if ! command -v omarchy >/dev/null 2>&1; then
     echo "note: \`omarchy\` not on PATH — plugin files are in place"

@@ -29,7 +29,6 @@ PanelWindow {
 
   screen: overlay.anchorWindow ? overlay.anchorWindow.screen : null
   visible: overlay.showLock
-  focus: overlay.showLock
   color: "transparent"
   exclusionMode: ExclusionMode.Ignore
   WlrLayershell.namespace: "wolfe.hearth-lock"

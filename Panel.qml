@@ -721,7 +721,7 @@ Panel {
                 model: Model.weekdayKeys()
                 Button {
                   text: Model.weekdayLabel(modelData)
-                  highlighted: root.scheduleDay === modelData
+                  selected: root.scheduleDay === modelData
                   onClicked: {
                     root.scheduleDay = modelData
                     root.scheduleNonce = root.scheduleNonce + 1
