@@ -34,46 +34,54 @@ Presence is the Hyprland window class — never a screenshot or a keylog.
                                              └──────────────────┘
 ```
 
-- **QML plugin** — bar icon + dropdown, same pattern as `omarchy.tailscale`
-- **`hearthd`** — user systemd service; owns the Iroh endpoint and policy ledger
-- **`hearth`** — CLI the plugin shells out to (`hearth status --json`)
+Omarchy plugins are **git clones of QML + `manifest.json`**. The plugin manager never runs install hooks and never asks for sudo. So Hearth is two pieces, same as Tailscale:
+
+- **`wolfe.hearth` plugin** — bar icon + dropdown. Installed with `omarchy plugin add`.
+- **`hearth` / `hearthd` binaries** — shipped as GitHub Release assets (not cargo on the laptop). Installed by `./install.sh`.
 
 Plugin id is `wolfe.hearth` (`omarchy.*` is reserved for first-party). A PR upstream would rename it to `omarchy.hearth`.
 
+## Install (one script)
+
+Repo is private, so you need [GitHub CLI](https://cli.github.com/) logged in as someone who can read `jtwolfe/hearth`.
+
+```bash
+# once per machine
+gh repo clone jtwolfe/hearth ~/src/hearth
+cd ~/src/hearth
+
+# parent laptop
+./install.sh
+
+# each kid laptop
+./install.sh --child
+```
+
+That will:
+
+1. Download `hearth` + `hearthd` from the latest [GitHub Release](https://github.com/jtwolfe/hearth/releases) for your CPU
+2. Put them in `~/.local/bin`
+3. Enable `hearthd.service` as a user unit
+4. Run `omarchy plugin add git@github.com:jtwolfe/hearth.git --enable` and pin the widget on the right of the bar
+
+`omarchy plugin add` only clones this git repo (manifest + QML). It does **not** run `install.sh` — that is Omarchy's contract, and we follow it.
+
+### From source (only if you want to)
+
+```bash
+./install.sh --from-source
+```
+
+Needs a recent Rust toolchain. Prefer the release binaries; that is the supported path.
+
 ## Pairing (no public server of yours)
 
-1. Parent opens Hearth → **Pair a laptop**. Panel shows a QR (full Iroh `EndpointTicket`) and a six-character code.
-2. Same LAN: the code is enough — `hearthd` advertises via mDNS.
+1. Parent opens Hearth → **Pair a laptop**, or `hearth pair create`. Panel shows a QR and a six-character code.
+2. Same LAN: the code is enough.
 3. Off-LAN: scan the QR (or paste the ticket). Iroh's n0 relays help *find* the endpoint and punch holes; they are not a household database.
-4. Both sides confirm the endpoint fingerprint. Device ids are stored locally under `~/.local/share/hearth/`.
+4. Both sides confirm. Device ids stay in `~/.local/share/hearth/`.
 
 After that, reconnect is endpoint-id → hole punch. School NATs often need a relay for the first packets; traffic upgrades to direct when it can.
-
-## Install on Omarchy
-
-```bash
-# 1. Daemon
-git clone git@github.com:jtwolfe/hearth.git
-cd hearth/daemon
-cargo install --path . --bins
-mkdir -p ~/.config/systemd/user
-cp ../systemd/hearthd.service ~/.config/systemd/user/
-systemctl --user daemon-reload
-systemctl --user enable --now hearthd.service
-
-# Role: parent (default) or child
-# HEARTH_ROLE=child systemctl --user restart hearthd
-
-# 2. Plugin
-omarchy plugin add git@github.com:jtwolfe/hearth.git --enable
-omarchy bar move wolfe.hearth --section right --index 0
-```
-
-Or copy the plugin files into `~/.config/omarchy/plugins/wolfe.hearth/` and run:
-
-```bash
-omarchy-shell shell rescanPlugins
-```
 
 ## CLI
 
@@ -93,44 +101,42 @@ hearth policy set <id> --limit 120 --bedtime 20:30
 ## Layout
 
 ```
-manifest.json          Omarchy plugin manifest (bar-widget)
-Panel.qml              Bar icon + dropdown panel
-HearthIcon.qml         House mark with ember badge
-Model.js               Status parsing helpers
-Service.qml            Polls `hearth status --json`
-daemon/                Rust workspace
-  Cargo.toml
-  src/
-    main.rs            hearthd entry
-    ctl.rs             hearth CLI
-    lib.rs
-    proto.rs           wire + RPC types
-    mesh.rs            Iroh endpoint
-    pairing.rs         codes + tickets + QR
-    store.rs           household.json ledger
-    hypr.rs            active window via Hyprland IPC
-    screen_time.rs     idle-aware minute ledger
-    updates.rs         omarchy-update check / apply
-    ipc.rs             Unix socket JSON-RPC
-systemd/hearthd.service
-scripts/install.sh
+manifest.json              Omarchy plugin contract (must stay at repo root)
+Panel.qml                  Bar icon + dropdown
+HearthIcon.qml             House mark with ember badge
+Model.js                   Status parsing helpers
+Service.qml                Polls `hearth status --json`
+install.sh                 Downloads release bins + enables plugin + systemd
+daemon/                    Rust sources for hearthd + hearth
+systemd/hearthd.service    Template (install.sh rewrites ExecStart)
+.github/workflows/         CI + tagged releases of prebuilt bins
+```
+
+## Releases
+
+Pushing a `v*` tag builds glibc binaries on GitHub Actions and attaches:
+
+- `hearth-<ver>-x86_64-unknown-linux-gnu.tar.gz`
+- `hearth-<ver>-aarch64-unknown-linux-gnu.tar.gz`
+
+Each tarball contains `hearth`, `hearthd`, and `hearthd.service`.
+
+```bash
+git tag v0.1.0
+git push origin v0.1.0
 ```
 
 ## Incorporating into Omarchy
 
-This follows the same contract as `omarchy.tailscale`:
+Same contract as `omarchy.tailscale`:
 
 - `kinds: ["bar-widget"]`
-- `BarIconButton` + `KeyboardPanel` + `PanelHero`
-- `IpcHandler` target `wolfe.hearth`
+- `entryPoints.barWidget: "Panel.qml"`
+- `BarIconButton` + `KeyboardPanel` + `IpcHandler` target `wolfe.hearth`
 - `Process { command: ["hearth", "status", "--json"] }`
+- no install hook, no sudo, no reserved `omarchy.*` id
 
-A first-party port would:
-
-1. Move QML into `shell/plugins/panels/hearth/`
-2. Rename the id to `omarchy.hearth`
-3. Package `hearthd` like other Omarchy user services
-4. Keep Iroh out of the QML process
+A first-party port would move the QML into `shell/plugins/`, rename the id to `omarchy.hearth`, and package `hearthd` like other Omarchy user services.
 
 ## Privacy
 

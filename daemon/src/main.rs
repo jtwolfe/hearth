@@ -1,4 +1,3 @@
-use anyhow::Context;
 use chrono::Datelike;
 use hearth::hypr;
 use hearth::ipc;
@@ -15,6 +14,7 @@ use tracing::{info, warn};
 struct App {
     household: Household,
     pairing: Option<Pairing>,
+    #[allow(dead_code)]
     mesh: Mesh,
     last_day: u32,
 }
@@ -55,22 +55,23 @@ async fn main() -> anyhow::Result<()> {
         loop {
             interval.tick().await;
             let mut g = tick_app.lock().await;
-            screen_time::rollover_if_needed(&mut g.last_day, &mut g.household);
-            screen_time::tick(&mut g.household);
-            g.household.self_device.update_available = updates::update_available();
-            if g.household.self_device.locked {
+            let app = &mut *g;
+            screen_time::rollover_if_needed(&mut app.last_day, &mut app.household);
+            screen_time::tick(&mut app.household);
+            app.household.self_device.update_available = updates::update_available();
+            if app.household.self_device.locked {
                 let _ = std::process::Command::new("loginctl")
                     .args(["lock-session"])
                     .status();
             }
             if let Ok(focus) = hypr::active_window() {
-                if !g.household.self_device.locked {
-                    g.household.self_device.app_class = focus.class;
-                    g.household.self_device.app_title = focus.title;
+                if !app.household.self_device.locked {
+                    app.household.self_device.app_class = focus.class;
+                    app.household.self_device.app_title = focus.title;
                 }
             }
             if let Ok(p) = store::household_path() {
-                let _ = store::save(&p, &g.household);
+                let _ = store::save(&p, &app.household);
             }
         }
     });
@@ -175,10 +176,12 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         }
         Rpc::UpdatePush { id: _ } => updates::apply_update().map(|_| ()),
         Rpc::Ask { minutes } => {
+            let from = g.household.self_device.id.clone();
+            let from_name = g.household.self_device.name.clone();
             g.household.asks.push(TimeAsk {
                 id: format!("ask-{}", chrono::Utc::now().timestamp()),
-                from: g.household.self_device.id.clone(),
-                from_name: g.household.self_device.name.clone(),
+                from,
+                from_name,
                 minutes,
             });
             Ok(())

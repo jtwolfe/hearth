@@ -1,0 +1,47 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  daemon:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: daemon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: daemon -> target
+      - name: Check
+        run: cargo check --locked --bins
+      - name: Test
+        run: cargo test --locked --bins --lib
+
+  plugin:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Manifest at repo root
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, sys
+          m = json.loads(pathlib.Path("manifest.json").read_text())
+          assert m["schemaVersion"] == 1
+          assert m["id"] == "wolfe.hearth"
+          assert "bar-widget" in m["kinds"]
+          assert m["entryPoints"]["barWidget"] == "Panel.qml"
+          for p in ("Panel.qml", "Service.qml", "Model.js", "HearthIcon.qml"):
+              assert pathlib.Path(p).is_file(), p
+          print("plugin contract ok")
+          PY
+      - name: No symlinks (Omarchy validator)
+        run: |
+          if find . -type l | grep -v '^\./.git'; then
+            echo "symlinks are forbidden in Omarchy plugins" >&2
+            exit 1
+          fi
