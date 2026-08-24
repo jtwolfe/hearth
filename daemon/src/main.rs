@@ -84,7 +84,7 @@ async fn main() -> anyhow::Result<()> {
 
     let beacon_app = app.clone();
     tokio::spawn(async move {
-        lan_beacon_loop(beacon_app).await;
+        pairing_maintenance_loop(beacon_app).await;
     });
 
     let listener = ipc::bind().await?;
@@ -194,12 +194,7 @@ fn allowlist(h: &Household) -> BTreeSet<EndpointId> {
 }
 
 fn expire_pairing(g: &mut App) -> bool {
-    if g.household
-        .pairing
-        .as_ref()
-        .is_some_and(pairing::is_expired)
-    {
-        g.household.pairing = None;
+    if g.household.expire_pairing() {
         persist(&g.household);
         true
     } else {
@@ -491,13 +486,13 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
         MeshEvent::IncomingUnknown { from, msg } => {
             if let Wire::PairAck { code, device } = msg {
                 let from_id = from.to_string();
+                let mut refresh_peers = false;
+                let mut expired = false;
                 let mesh = {
                     let mut g = app.lock().await;
-                    let live =
-                        g.household.pairing.as_ref().map(|p| {
-                            !pairing::is_expired(p) && pairing::codes_match(&p.code, &code)
-                        });
-                    if live == Some(true) {
+                    if expire_pairing(&mut g) {
+                        expired = true;
+                    } else {
                         let name = if !device.name.is_empty() && device.name != device.id {
                             Some(device.name)
                         } else if !device.hostname.is_empty() {
@@ -508,14 +503,25 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                             None
                         };
                         if let Some(p) = g.household.pairing.as_mut() {
-                            pairing::record_guest(p, &from_id, name);
+                            if pairing::codes_match(&p.code, &code) {
+                                let vacant = p.guest_id.is_none() && p.guest_endpoint.is_none();
+                                if pairing::record_guest_if_vacant(p, &from_id, name) && vacant {
+                                    persist(&g.household);
+                                    refresh_peers = true;
+                                }
+                            }
                         }
-                        persist(&g.household);
                     }
                     g.mesh.clone()
                 };
-                let peers = allowlist(&app.lock().await.household);
-                let _ = mesh.set_peers(peers).await;
+                if expired {
+                    let _ = mesh.set_pairing(false, None).await;
+                    let peers = allowlist(&app.lock().await.household);
+                    let _ = mesh.set_peers(peers).await;
+                } else if refresh_peers {
+                    let peers = allowlist(&app.lock().await.household);
+                    let _ = mesh.set_peers(peers).await;
+                }
             }
         }
         MeshEvent::Recv { from, msg, path } => {
@@ -900,34 +906,47 @@ async fn handle_pair_join(app: Arc<Mutex<App>>, raw: String) -> RpcReply {
 }
 
 async fn handle_pair_confirm(app: Arc<Mutex<App>>, name: Option<String>) -> RpcReply {
-    let (mesh, peers, wires, err) = {
-        let mut g = app.lock().await;
-        match g.household.trust_pairing(name) {
-            Ok(peer) => {
-                persist(&g.household);
-                let wires = confirm_wires(&mut g, &peer.id);
-                (g.mesh.clone(), allowlist(&g.household), wires, None)
+    let mut g = app.lock().await;
+    match g.household.trust_pairing(name) {
+        Ok(peer) => {
+            persist(&g.household);
+            let wires = confirm_wires(&mut g, &peer.id);
+            let mesh = g.mesh.clone();
+            let peers = allowlist(&g.household);
+            drop(g);
+            let _ = mesh.set_pairing(false, None).await;
+            let _ = mesh.set_peers(peers).await;
+            for (to, msg) in wires {
+                if let Err(e) = mesh.send_sync(to, msg).await {
+                    warn!("pair confirm send: {e:#}");
+                }
             }
-            Err(e) => (
-                g.mesh.clone(),
-                allowlist(&g.household),
-                Vec::new(),
-                Some(e.to_string()),
-            ),
+            let g = app.lock().await;
+            RpcReply {
+                ok: true,
+                error: None,
+                status: Some(snapshot(&g)),
+            }
         }
-    };
-    let _ = mesh.set_pairing(false, None).await;
-    let _ = mesh.set_peers(peers).await;
-    for (to, msg) in wires {
-        if let Err(e) = mesh.send_sync(to, msg).await {
-            warn!("pair confirm send: {e:#}");
+        Err(e) => {
+            let cleared = g.household.pairing.is_none();
+            if cleared {
+                persist(&g.household);
+            }
+            let mesh = g.mesh.clone();
+            let peers = allowlist(&g.household);
+            let status = snapshot(&g);
+            drop(g);
+            if cleared {
+                let _ = mesh.set_pairing(false, None).await;
+                let _ = mesh.set_peers(peers).await;
+            }
+            RpcReply {
+                ok: false,
+                error: Some(e.to_string()),
+                status: Some(status),
+            }
         }
-    }
-    let g = app.lock().await;
-    RpcReply {
-        ok: err.is_none(),
-        error: err,
-        status: Some(snapshot(&g)),
     }
 }
 
@@ -949,17 +968,18 @@ async fn handle_pair_cancel(app: Arc<Mutex<App>>) -> RpcReply {
     }
 }
 
-async fn lan_beacon_loop(app: Arc<Mutex<App>>) {
-    if !lan::enabled() {
-        return;
-    }
-    let port = lan::port();
-    let sock = match lan::bind_sender(port) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::debug!("lan beacon bind: {e:#}");
-            return;
+async fn pairing_maintenance_loop(app: Arc<Mutex<App>>) {
+    let sock = if lan::enabled() {
+        let port = lan::port();
+        match lan::bind_sender(port) {
+            Ok(s) => Some((s, port)),
+            Err(e) => {
+                tracing::debug!("lan beacon bind: {e:#}");
+                None
+            }
         }
+    } else {
+        None
     };
     let mut interval = tokio::time::interval(lan::BEACON_EVERY);
     loop {
@@ -968,7 +988,7 @@ async fn lan_beacon_loop(app: Arc<Mutex<App>>) {
             let mut g = app.lock().await;
             if expire_pairing(&mut g) {
                 (None, true)
-            } else if !matches!(g.household.role, Role::Parent) {
+            } else if sock.is_none() || !matches!(g.household.role, Role::Parent) {
                 (None, false)
             } else if let Some(p) = g.household.pairing.clone() {
                 let name = if g.household.self_device.name.is_empty() {
@@ -992,9 +1012,11 @@ async fn lan_beacon_loop(app: Arc<Mutex<App>>) {
         if expired {
             let mesh = app.lock().await.mesh.clone();
             let _ = mesh.set_pairing(false, None).await;
+            let peers = allowlist(&app.lock().await.household);
+            let _ = mesh.set_peers(peers).await;
         }
-        if let Some(offer) = offer {
-            let _ = lan::send_offer(&sock, port, &offer).await;
+        if let (Some((sock, port)), Some(offer)) = (sock.as_ref(), offer) {
+            let _ = lan::send_offer(sock, *port, &offer).await;
         }
     }
 }

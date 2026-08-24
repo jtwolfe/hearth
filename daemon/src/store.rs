@@ -97,6 +97,19 @@ impl Household {
         }
     }
 
+    pub fn expire_pairing(&mut self) -> bool {
+        if self
+            .pairing
+            .as_ref()
+            .is_some_and(crate::pairing::is_expired)
+        {
+            self.pairing = None;
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn adopt_join(&mut self, join: &crate::pairing::JoinResult) {
         self.pairing = Some(Pairing {
             code: crate::pairing::display_code(&join.code),
@@ -515,5 +528,30 @@ mod tests {
         h.apply_inbound_lock(false);
         assert!(!h.self_device.parent_lock);
         assert!(!h.self_device.locked);
+    }
+
+    #[test]
+    fn trust_without_guest_leaves_pairing() {
+        let mut h = Household::new(Role::Parent, "p".into());
+        h.pairing = Some(crate::pairing::mint("parentid"));
+        let err = h.trust_pairing(None).unwrap_err();
+        assert!(err.to_string().contains("no system to trust yet"));
+        assert!(
+            h.pairing.is_some(),
+            "confirm before PairAck must not clear pairing"
+        );
+    }
+
+    #[test]
+    fn expire_pairing_clears_only_when_due() {
+        let mut h = Household::new(Role::Parent, "p".into());
+        h.pairing = Some(crate::pairing::mint("parentid"));
+        assert!(!h.expire_pairing());
+        assert!(h.pairing.is_some());
+        if let Some(p) = h.pairing.as_mut() {
+            p.expires_at = (chrono::Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
+        }
+        assert!(h.expire_pairing());
+        assert!(h.pairing.is_none());
     }
 }

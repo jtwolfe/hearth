@@ -17,9 +17,13 @@ QtObject {
   property bool installed: false
   property bool busy: false
   property string lastError: ""
+  property int statusEpoch: 0
+  property int inflightPollEpoch: 0
   readonly property bool alert: Model.hasAlert(status)
 
   function refresh() {
+    if (root.busy) return
+    inflightPollEpoch = statusEpoch
     statusProcess.running = false
     statusProcess.running = true
   }
@@ -35,6 +39,7 @@ QtObject {
   }
 
   function run(args) {
+    root.statusEpoch += 1
     actionProcess.command = ["hearth", "--json"].concat(args)
     root.busy = true
     actionProcess.running = true
@@ -64,6 +69,8 @@ QtObject {
     running: true
     stdout: StdioCollector {
       onStreamFinished: {
+        if (root.busy) return
+        if (inflightPollEpoch !== statusEpoch) return
         const parsed = Model.parseStatus(text)
         root.status = parsed
         root.installed = parsed.ok !== false || parsed.self !== undefined

@@ -187,6 +187,41 @@ impl MeshHandle {
         }
     }
 
+    /// One-shot PairAck: succeeds only if the parent writes an accept frame.
+    /// Deny/close without a reply is `pairing rejected` — not a successful join.
+    pub async fn send_pair_ack(&self, to: EndpointId, msg: Wire) -> anyhow::Result<()> {
+        let bytes = encode_frame(&msg)?;
+        let ep = self.endpoint.clone();
+        let work = async move {
+            let conn = connect_peer(&ep, to).await?;
+            let (mut send, recv) = conn
+                .open_bi()
+                .await
+                .map_err(|e| anyhow::anyhow!("open_bi: {e}"))?;
+            send.write_all(&bytes)
+                .await
+                .map_err(|e| anyhow::anyhow!("write: {e}"))?;
+            let _ = send.finish();
+            let mut reader = FrameReader::new(recv);
+            let line = match reader.next().await {
+                Ok(line) => line,
+                Err(e) => {
+                    conn.close(0u32.into(), b"pair");
+                    anyhow::bail!("pairing rejected: {e:#}");
+                }
+            };
+            conn.close(0u32.into(), b"pair");
+            match line {
+                Some(line) if decode_frame(&line).ok().flatten().is_some() => Ok(()),
+                _ => anyhow::bail!("pairing rejected"),
+            }
+        };
+        match tokio::time::timeout(SEND_SYNC_TIMEOUT, work).await {
+            Ok(r) => r,
+            Err(_) => Err(anyhow::anyhow!("send timeout")),
+        }
+    }
+
     pub async fn broadcast(&self, msg: Wire) -> anyhow::Result<()> {
         self.tx
             .send(MeshCmd::Broadcast { msg })
@@ -472,7 +507,7 @@ async fn handle_unknown(
     events: mpsc::Sender<MeshEvent>,
 ) {
     let from = conn.remote_id();
-    let Ok((_send, recv)) = conn.accept_bi().await else {
+    let Ok((mut send, recv)) = conn.accept_bi().await else {
         conn.close(0u32.into(), b"deny");
         return;
     };
@@ -513,9 +548,14 @@ async fn handle_unknown(
     match action {
         AcceptAction::AllowUnknownPairAck => {
             if let Some(msg) = decoded {
+                if let Ok(bytes) = encode_frame(&msg) {
+                    if send.write_all(&bytes).await.is_ok() {
+                        let _ = send.finish();
+                        let _ = send.stopped().await;
+                    }
+                }
                 let _ = events.send(MeshEvent::IncomingUnknown { from, msg }).await;
             }
-            conn.close(0u32.into(), b"pair");
         }
         AcceptAction::IgnoreTag => {
             info!(peer = %from, "unknown wire tag, ignoring");
@@ -1357,6 +1397,8 @@ mod tests {
                 )
                 .await
                 .expect("write failed ack");
+            // Let the parent accept-filter count the miss before we tear down.
+            tokio::time::sleep(Duration::from_millis(100)).await;
             // Reset reconnect backoff so the next unknown PairAck is not
             // stuck behind 1s/2s/4s… waits that exceed SendSync's 10s.
             let _ = child.drop_peer(parent.id()).await;
