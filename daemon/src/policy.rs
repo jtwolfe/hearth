@@ -36,7 +36,7 @@ impl DateKey {
     }
 
     pub fn date_part(raw: &str) -> &str {
-        raw.split('|').next().unwrap_or(raw)
+        crate::proto::date_key_date_part(raw)
     }
 }
 
@@ -45,9 +45,26 @@ pub fn parse_hhmm(raw: &str) -> Option<NaiveTime> {
     if raw.is_empty() {
         return None;
     }
-    NaiveTime::parse_from_str(raw, "%H:%M")
-        .ok()
-        .or_else(|| NaiveTime::parse_from_str(raw, "%k:%M").ok())
+    let (h_str, m_str) = raw.split_once(':')?;
+    if h_str.is_empty()
+        || h_str.len() > 2
+        || m_str.len() != 2
+        || !h_str.chars().all(|c| c.is_ascii_digit())
+        || !m_str.chars().all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let h: u32 = h_str.parse().ok()?;
+    let m: u32 = m_str.parse().ok()?;
+    NaiveTime::from_hms_opt(h, m, 0)
+}
+
+pub fn format_hhmm(t: NaiveTime) -> String {
+    t.format("%H:%M").to_string()
+}
+
+pub fn normalize_hhmm(raw: &str) -> Option<String> {
+    parse_hhmm(raw).map(format_hhmm)
 }
 
 pub fn parse_window(raw: &str) -> anyhow::Result<TimeWindow> {
@@ -55,15 +72,13 @@ pub fn parse_window(raw: &str) -> anyhow::Result<TimeWindow> {
     let Some((start, end)) = raw.split_once('-') else {
         anyhow::bail!("window must be HH:MM-HH:MM");
     };
-    let start = start.trim();
-    let end = end.trim();
-    if parse_hhmm(start).is_none() || parse_hhmm(end).is_none() {
+    let Some(start) = normalize_hhmm(start) else {
         anyhow::bail!("window must be HH:MM-HH:MM");
-    }
-    Ok(TimeWindow {
-        start: start.to_string(),
-        end: end.to_string(),
-    })
+    };
+    let Some(end) = normalize_hhmm(end) else {
+        anyhow::bail!("window must be HH:MM-HH:MM");
+    };
+    Ok(TimeWindow { start, end })
 }
 
 fn require_hhmm(label: &str, raw: &str) -> anyhow::Result<()> {
@@ -151,9 +166,18 @@ pub fn in_any_window(now: NaiveTime, windows: &[TimeWindow]) -> bool {
 }
 
 pub fn lock_reasons_at(d: &Device, now: DateTime<Local>) -> Vec<LockReason> {
+    let today_wake = weekday_plan(&d.schedule, now.date_naive()).wake.as_str();
+    // After midnight, the sleep ends at the upcoming calendar day's wake
+    // (weekend 09:00), not yesterday's weekday 07:00.
+    let before_today_wake = parse_hhmm(today_wake).is_some_and(|w| now.time() < w);
     let plan = plan_for(&d.schedule, now);
+    let wake_for_bed = if before_today_wake {
+        today_wake
+    } else {
+        plan.wake.as_str()
+    };
     let mut reasons = Vec::new();
-    if in_bedtime(now.time(), &plan.bedtime, &plan.wake) {
+    if in_bedtime(now.time(), &plan.bedtime, wake_for_bed) {
         reasons.push(LockReason::Bedtime);
     }
     if !plan.windows.is_empty() && !in_any_window(now.time(), &plan.windows) {
@@ -277,6 +301,53 @@ pub struct PolicyPatch {
     pub day: Option<String>,
 }
 
+fn require_hhmm_required(label: &str, raw: &str) -> anyhow::Result<()> {
+    if parse_hhmm(raw).is_none() {
+        anyhow::bail!("{label} must be HH:MM");
+    }
+    Ok(())
+}
+
+fn validate_plan(day: &str, plan: &DayPlan) -> anyhow::Result<()> {
+    require_hhmm(&format!("{day} bedtime"), &plan.bedtime)?;
+    require_hhmm(&format!("{day} wake"), &plan.wake)?;
+    for w in &plan.windows {
+        require_hhmm_required(&format!("{day} window start"), &w.start)?;
+        require_hhmm_required(&format!("{day} window end"), &w.end)?;
+    }
+    Ok(())
+}
+
+fn validate_schedule(schedule: &Schedule) -> anyhow::Result<()> {
+    for (key, plan) in Weekdays::KEYS.iter().zip(schedule.weekdays.days()) {
+        validate_plan(key, plan)?;
+    }
+    Ok(())
+}
+
+fn normalize_plan(plan: &mut DayPlan) {
+    if let Some(t) = normalize_hhmm(&plan.bedtime) {
+        plan.bedtime = t;
+    }
+    if let Some(t) = normalize_hhmm(&plan.wake) {
+        plan.wake = t;
+    }
+    for w in &mut plan.windows {
+        if let Some(t) = normalize_hhmm(&w.start) {
+            w.start = t;
+        }
+        if let Some(t) = normalize_hhmm(&w.end) {
+            w.end = t;
+        }
+    }
+}
+
+fn normalize_schedule(schedule: &mut Schedule) {
+    for plan in schedule.weekdays.days_mut() {
+        normalize_plan(plan);
+    }
+}
+
 fn validate_patch(patch: &PolicyPatch) -> anyhow::Result<()> {
     if let Some(b) = &patch.bedtime {
         require_hhmm("bedtime", b)?;
@@ -286,8 +357,8 @@ fn validate_patch(patch: &PolicyPatch) -> anyhow::Result<()> {
     }
     if let Some(windows) = &patch.windows {
         for w in windows {
-            require_hhmm("window start", &w.start)?;
-            require_hhmm("window end", &w.end)?;
+            require_hhmm_required("window start", &w.start)?;
+            require_hhmm_required("window end", &w.end)?;
         }
     }
     Ok(())
@@ -298,13 +369,19 @@ fn apply_shortcuts(plan: &mut DayPlan, patch: &PolicyPatch) {
         plan.cap_minutes = n;
     }
     if let Some(b) = &patch.bedtime {
-        plan.bedtime = b.trim().to_string();
+        plan.bedtime = normalize_hhmm(b).unwrap_or_else(|| b.trim().to_string());
     }
     if let Some(w) = &patch.wake {
-        plan.wake = w.trim().to_string();
+        plan.wake = normalize_hhmm(w).unwrap_or_else(|| w.trim().to_string());
     }
     if let Some(windows) = &patch.windows {
-        plan.windows = windows.clone();
+        plan.windows = windows
+            .iter()
+            .map(|w| TimeWindow {
+                start: normalize_hhmm(&w.start).unwrap_or_else(|| w.start.clone()),
+                end: normalize_hhmm(&w.end).unwrap_or_else(|| w.end.clone()),
+            })
+            .collect();
     }
 }
 
@@ -328,7 +405,9 @@ pub fn apply_policy_set(
     patch: PolicyPatch,
     now_millis: u64,
 ) -> anyhow::Result<u64> {
-    if let Some(schedule) = patch.schedule {
+    if let Some(mut schedule) = patch.schedule {
+        validate_schedule(&schedule)?;
+        normalize_schedule(&mut schedule);
         device.schedule = schedule;
     } else {
         if patch.limit.is_none()
@@ -353,6 +432,15 @@ pub fn apply_policy_set(
 
 /// Minute accounting: 60s of non-idle, unlocked time.
 pub fn account_second(h: &mut Household, idle: bool, used_secs: &mut u32) -> bool {
+    account_second_at(h, idle, used_secs, Local::now())
+}
+
+pub fn account_second_at(
+    h: &mut Household,
+    idle: bool,
+    used_secs: &mut u32,
+    now: DateTime<Local>,
+) -> bool {
     if !matches!(h.role, Role::Child) {
         return false;
     }
@@ -366,7 +454,7 @@ pub fn account_second(h: &mut Household, idle: bool, used_secs: &mut u32) -> boo
     if *used_secs >= 60 {
         *used_secs = 0;
         h.self_device.minutes_today = h.self_device.minutes_today.saturating_add(1);
-        evaluate(h);
+        evaluate_at(h, now);
         return true;
     }
     false
@@ -707,5 +795,175 @@ mod tests {
         crate::proto::apply_inbound_policy(&mut d, 11, Schedule::default_parent());
         assert_eq!(d.schedule_revision, 11);
         assert_eq!(d.schedule.weekdays.mon.cap_minutes, 0);
+    }
+
+    #[test]
+    fn parse_hhmm_accepts_unpadded_hour() {
+        assert_eq!(parse_hhmm("7:00"), parse_hhmm("07:00"));
+        assert_eq!(parse_hhmm("9:00"), NaiveTime::from_hms_opt(9, 0, 0));
+        assert!(parse_hhmm("25:00").is_none());
+        assert!(parse_hhmm("7:0").is_none());
+        assert!(parse_hhmm("7:00am").is_none());
+    }
+
+    #[test]
+    fn policy_set_schedule_rejects_invalid_bedtime() {
+        let mut d = Household::new(Role::Child, "c".into()).self_device;
+        let mut s = Schedule::default_child();
+        s.weekdays.mon.bedtime = "9:99".into();
+        let err = apply_policy_set(
+            &mut d,
+            PolicyPatch {
+                schedule: Some(s),
+                limit: None,
+                bedtime: None,
+                wake: None,
+                windows: None,
+                day: None,
+            },
+            1,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("HH:MM"));
+        assert_eq!(d.schedule.weekdays.mon.bedtime, "20:30");
+    }
+
+    #[test]
+    fn policy_set_schedule_normalizes_unpadded() {
+        let mut d = Household::new(Role::Child, "c".into()).self_device;
+        let mut s = Schedule::default_child();
+        s.weekdays.mon.bedtime = "9:00".into();
+        s.weekdays.mon.wake = "7:00".into();
+        apply_policy_set(
+            &mut d,
+            PolicyPatch {
+                schedule: Some(s),
+                limit: None,
+                bedtime: None,
+                wake: None,
+                windows: None,
+                day: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(d.schedule.weekdays.mon.bedtime, "09:00");
+        assert_eq!(d.schedule.weekdays.mon.wake, "07:00");
+    }
+
+    fn weekend_sleep_in(h: &mut Household) {
+        for day in [
+            &mut h.self_device.schedule.weekdays.sat,
+            &mut h.self_device.schedule.weekdays.sun,
+        ] {
+            day.wake = "09:00".into();
+            day.windows = vec![TimeWindow {
+                start: "09:00".into(),
+                end: "20:30".into(),
+            }];
+        }
+    }
+
+    #[test]
+    fn weekend_wake_holds_sunday_morning() {
+        // Saturday 2026-08-22, Sunday 23. Weekdays wake 07:00; weekend 09:00.
+        let sat_pm = local(2026, 8, 22, 22, 0);
+        let mut h = child_at(sat_pm);
+        weekend_sleep_in(&mut h);
+        h.self_device.minutes_today = 40;
+        h.self_device.extra_minutes = 10;
+        evaluate_at(&mut h, sat_pm);
+        assert_eq!(DateKey::date_part(&h.self_device.date_key), "2026-08-22");
+        assert!(h.self_device.locked);
+
+        evaluate_at(&mut h, local(2026, 8, 23, 8, 0));
+        assert_eq!(DateKey::date_part(&h.self_device.date_key), "2026-08-22");
+        assert_eq!(h.self_device.minutes_today, 40);
+        assert_eq!(h.self_device.extra_minutes, 10);
+        assert!(h.self_device.locked);
+        assert_eq!(
+            h.self_device.lock_reason.as_deref(),
+            Some(lock::REASON_BEDTIME)
+        );
+
+        evaluate_at(&mut h, local(2026, 8, 23, 9, 0));
+        assert_eq!(DateKey::date_part(&h.self_device.date_key), "2026-08-23");
+        assert_eq!(h.self_device.minutes_today, 0);
+        assert_eq!(h.self_device.extra_minutes, 0);
+        assert!(!h.self_device.locked);
+    }
+
+    #[test]
+    fn midnight_with_wake_keeps_counters() {
+        let sat_pm = local(2026, 8, 22, 22, 0);
+        let mut h = child_at(sat_pm);
+        h.self_device.minutes_today = 40;
+        h.self_device.extra_minutes = 10;
+        evaluate_at(&mut h, sat_pm);
+        evaluate_at(&mut h, local(2026, 8, 23, 0, 30));
+        assert_eq!(h.self_device.minutes_today, 40);
+        assert_eq!(h.self_device.extra_minutes, 10);
+        assert!(h.self_device.locked);
+        assert_eq!(DateKey::date_part(&h.self_device.date_key), "2026-08-22");
+        assert_eq!(
+            h.self_device.lock_reason.as_deref(),
+            Some(lock::REASON_BEDTIME)
+        );
+    }
+
+    #[test]
+    fn midnight_without_wake_zeros_counters() {
+        let sat_pm = local(2026, 8, 22, 22, 0);
+        let mut h = child_at(sat_pm);
+        for day in h.self_device.schedule.weekdays.days_mut() {
+            day.wake.clear();
+            day.windows.clear();
+        }
+        h.self_device.minutes_today = 40;
+        h.self_device.extra_minutes = 10;
+        evaluate_at(&mut h, sat_pm);
+        evaluate_at(&mut h, local(2026, 8, 23, 0, 30));
+        assert_eq!(h.self_device.minutes_today, 0);
+        assert_eq!(h.self_device.extra_minutes, 0);
+        assert!(!h.self_device.locked);
+        assert_eq!(DateKey::date_part(&h.self_device.date_key), "2026-08-23");
+    }
+
+    #[test]
+    fn account_second_counts_unlocked_non_idle_and_idle_does_not() {
+        let now = local(2026, 8, 24, 12, 0);
+        let mut h = child_at(now);
+        for day in h.self_device.schedule.weekdays.days_mut() {
+            day.bedtime.clear();
+            day.windows.clear();
+            day.cap_minutes = 1;
+        }
+        evaluate_at(&mut h, now);
+        assert!(!h.self_device.locked);
+        let mut used = 0;
+        for _ in 0..59 {
+            assert!(!account_second_at(&mut h, false, &mut used, now));
+        }
+        assert_eq!(h.self_device.minutes_today, 0);
+        assert!(account_second_at(&mut h, false, &mut used, now));
+        assert_eq!(h.self_device.minutes_today, 1);
+        assert_eq!(used, 0);
+        assert!(h.self_device.locked);
+        assert_eq!(h.self_device.lock_reason.as_deref(), Some(lock::REASON_CAP));
+
+        let mut idle_h = child_at(now);
+        for day in idle_h.self_device.schedule.weekdays.days_mut() {
+            day.bedtime.clear();
+            day.windows.clear();
+            day.cap_minutes = 1;
+        }
+        evaluate_at(&mut idle_h, now);
+        let mut idle_used = 0;
+        for _ in 0..60 {
+            assert!(!account_second_at(&mut idle_h, true, &mut idle_used, now));
+        }
+        assert_eq!(idle_h.self_device.minutes_today, 0);
+        assert_eq!(idle_used, 0);
+        assert!(!idle_h.self_device.locked);
     }
 }

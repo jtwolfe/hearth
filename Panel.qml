@@ -51,7 +51,7 @@ Panel {
   readonly property string heroMeta: {
     if (!hearth.installed) return "hearthd is not running"
     if (isParent) return Model.heroPhrase(phraseIndex)
-    if (self.paired) return Model.formatMinutes(Model.remaining(self)) + " left today"
+    if (self.paired) return Model.remainingLabel(self)
     return "Not in a household"
   }
 
@@ -86,8 +86,52 @@ Panel {
     root.scheduleNonce = root.scheduleNonce + 1
   }
 
+  function commitTime(key, text) {
+    var n = Model.parseHhmm(text)
+    if (n === null) {
+      hearth.lastError = key + " must be HH:MM"
+      root.scheduleNonce = root.scheduleNonce + 1
+      return
+    }
+    hearth.lastError = ""
+    var fields = {}
+    fields[key] = n
+    root.updateEditPlan(fields)
+  }
+
+  function commitWindow(index, start, end) {
+    if (start !== undefined && start !== null) {
+      var ns = Model.parseHhmm(start)
+      if (!ns) {
+        hearth.lastError = "window must be HH:MM"
+        root.scheduleNonce = root.scheduleNonce + 1
+        return
+      }
+      start = ns
+    }
+    if (end !== undefined && end !== null) {
+      var ne = Model.parseHhmm(end)
+      if (!ne) {
+        hearth.lastError = "window must be HH:MM"
+        root.scheduleNonce = root.scheduleNonce + 1
+        return
+      }
+      end = ne
+    }
+    hearth.lastError = ""
+    root.scheduleDraft = Model.setWindow(root.scheduleDraft, root.scheduleDay, index, start, end)
+    root.scheduleNonce = root.scheduleNonce + 1
+  }
+
   function saveSchedule() {
-    hearth.setSchedule(root.scheduleDeviceId, JSON.stringify(root.scheduleDraft))
+    var n = Model.normalizeSchedule(root.scheduleDraft)
+    if (!n.ok) {
+      hearth.lastError = n.error
+      return
+    }
+    root.scheduleDraft = n.schedule
+    root.scheduleNonce = root.scheduleNonce + 1
+    hearth.setSchedule(root.scheduleDeviceId, JSON.stringify(n.schedule))
     root.armDismiss()
     root.screen = "home"
   }
@@ -577,7 +621,7 @@ Panel {
               width: parent.width
               text: root.editPlan.bedtime || ""
               placeholderText: "20:30"
-              onEditingFinished: root.updateEditPlan({ bedtime: text })
+              onEditingFinished: root.commitTime("bedtime", text)
             }
             Text {
               text: "Wake (HH:MM)"
@@ -589,7 +633,7 @@ Panel {
               width: parent.width
               text: root.editPlan.wake || ""
               placeholderText: "07:00"
-              onEditingFinished: root.updateEditPlan({ wake: text })
+              onEditingFinished: root.commitTime("wake", text)
             }
             Text {
               text: "Windows"
@@ -606,19 +650,13 @@ Panel {
                   width: Math.floor((parent.width - Style.space(60)) / 2)
                   text: modelData.start || ""
                   placeholderText: "07:00"
-                  onEditingFinished: {
-                    root.scheduleDraft = Model.setWindow(root.scheduleDraft, root.scheduleDay, index, text, undefined)
-                    root.scheduleNonce = root.scheduleNonce + 1
-                  }
+                  onEditingFinished: root.commitWindow(index, text, undefined)
                 }
                 TextField {
                   width: Math.floor((parent.width - Style.space(60)) / 2)
                   text: modelData.end || ""
                   placeholderText: "20:30"
-                  onEditingFinished: {
-                    root.scheduleDraft = Model.setWindow(root.scheduleDraft, root.scheduleDay, index, undefined, text)
-                    root.scheduleNonce = root.scheduleNonce + 1
-                  }
+                  onEditingFinished: root.commitWindow(index, undefined, text)
                 }
                 Button {
                   text: "×"

@@ -106,6 +106,7 @@ async fn main() -> anyhow::Result<()> {
     let overlay_app = app.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             let (is_child, need_hypr) = {

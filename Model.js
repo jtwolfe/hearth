@@ -8,14 +8,24 @@ function parseStatus(raw) {
   }
 }
 
+function hasDailyCap(device) {
+  return !!(device && device.limit_minutes > 0)
+}
+
 function remaining(device) {
-  if (!device) return 0
+  if (!hasDailyCap(device)) return 0
   var cap = todayCap(device)
   return Math.max(0, cap - (device.minutes_today || 0))
 }
 
+function remainingLabel(device) {
+  if (!device) return ""
+  if (!hasDailyCap(device)) return "No daily cap"
+  return formatMinutes(remaining(device)) + " left today"
+}
+
 function todayCap(device) {
-  if (!device) return 0
+  if (!hasDailyCap(device)) return 0
   return (device.limit_minutes || 0) + (device.extra_minutes || 0)
 }
 
@@ -131,6 +141,50 @@ function setWindow(schedule, day, index, start, end) {
   if (end !== undefined) p.windows[index].end = end
   s.weekdays[day] = p
   return s
+}
+
+function parseHhmm(s) {
+  if (s === undefined || s === null) return null
+  s = String(s).trim()
+  if (!s) return ""
+  var m = s.match(/^(\d{1,2}):(\d{2})$/)
+  if (!m) return null
+  var h = parseInt(m[1], 10)
+  var min = parseInt(m[2], 10)
+  if (h > 23 || min > 59) return null
+  return (h < 10 ? "0" : "") + h + ":" + (min < 10 ? "0" : "") + min
+}
+
+function normalizePlanTimes(p, dayLabel) {
+  p = normalizePlan(p)
+  if (p.bedtime) {
+    var b = parseHhmm(p.bedtime)
+    if (b === null) return { error: (dayLabel || "") + " bedtime must be HH:MM" }
+    p.bedtime = b
+  }
+  if (p.wake) {
+    var w = parseHhmm(p.wake)
+    if (w === null) return { error: (dayLabel || "") + " wake must be HH:MM" }
+    p.wake = w
+  }
+  for (var i = 0; i < (p.windows || []).length; i++) {
+    var ws = parseHhmm(p.windows[i].start)
+    var we = parseHhmm(p.windows[i].end)
+    if (!ws || !we) return { error: (dayLabel || "") + " window must be HH:MM-HH:MM" }
+    p.windows[i] = { start: ws, end: we }
+  }
+  return { plan: p }
+}
+
+function normalizeSchedule(s) {
+  var out = cloneSchedule(s)
+  for (var i = 0; i < WEEKDAYS.length; i++) {
+    var k = WEEKDAYS[i]
+    var r = normalizePlanTimes(out.weekdays[k], weekdayLabel(k))
+    if (r.error) return { ok: false, error: r.error }
+    out.weekdays[k] = r.plan
+  }
+  return { ok: true, schedule: out }
 }
 
 function scheduleSummary(device) {
