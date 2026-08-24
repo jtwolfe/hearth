@@ -41,6 +41,11 @@ Panel {
 
   function close() { root.controller.hide() }
 
+  // Bar.qml sizes the slot from this root's implicit size. Without these
+  // the icon loads, IPC works, and the slot is 0×0 — nothing to see.
+  implicitWidth: Math.max(button.implicitWidth, Style.bar.iconSlot)
+  implicitHeight: Math.max(button.implicitHeight, Style.bar.sizeHorizontal)
+
   IpcHandler {
     target: "wolfe.hearth"
     function open() { root.open() }
@@ -56,6 +61,7 @@ Panel {
     id: button
     anchors.fill: parent
     bar: root.bar
+    tooltipText: "Hearth"
     iconComponent: Component {
       Item {
         HearthIcon {
@@ -224,7 +230,7 @@ Panel {
 
           Button {
             visible: root.screen === "home" && root.isParent
-            text: "Pair a laptop"
+            text: "Pair a system"
             onClicked: { hearth.pairCreate(); root.screen = "pair-host" }
           }
 
@@ -260,7 +266,7 @@ Panel {
             Text {
               width: parent.width
               wrapMode: Text.WordWrap
-              text: "Show this code to the kid laptop. Pair at home once; Iroh remembers the endpoint."
+              text: "Show this code on the other system. Pair at home once; Iroh remembers the endpoint."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -273,7 +279,7 @@ Panel {
             }
             Button {
               visible: !!(hearth.status.pairing && hearth.status.pairing.guest_id)
-              text: "Trust this machine"
+              text: "Trust this system"
               onClicked: hearth.pairConfirm()
             }
             Button {

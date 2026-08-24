@@ -8,7 +8,7 @@ Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=hearth=info
 # Kid machines: Environment=HEARTH_ROLE=child
-Environment=PATH=%h/.local/bin:/usr/bin:/usr/local/bin
+Environment=PATH=%h/.local/bin:/usr/share/omarchy/bin:/usr/bin:/usr/local/bin
 
 [Install]
 WantedBy=default.target

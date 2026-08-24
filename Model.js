@@ -34,7 +34,7 @@ function heroPhrase(index) {
   var phrases = [
     "Keeping the house",
     "Counting minutes",
-    "Watching laptops",
+    "Watching systems",
     "Tending evenings",
     "Guarding bedtimes"
   ]

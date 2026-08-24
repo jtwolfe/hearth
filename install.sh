@@ -6,11 +6,13 @@
 # systemd unit, and (if `omarchy` is on PATH) the bar plugin itself.
 #
 # Usage:
-#   ./install.sh                 # parent laptop (default)
-#   ./install.sh --child         # kid laptop
+#   ./install.sh                 # parent system (default)
+#   ./install.sh --child         # child system
 #   ./install.sh --role child
+#   ./install.sh --from-source   # cargo build + plugin files from this checkout
 #
-# Repo is private: uses `gh` (GitHub CLI) for release download + plugin clone.
+# Repo is private: uses `gh` (GitHub CLI) for release download. The bar plugin
+# is copied from this checkout (Omarchy never runs install hooks).
 set -euo pipefail
 
 REPO="${HEARTH_REPO:-jtwolfe/hearth}"
@@ -32,7 +34,7 @@ Options:
   --role parent|child
   --version vX.Y.Z   Pin a release (default: latest)
   --prefix DIR       Install prefix (default: ~/.local)
-  --skip-plugin      Do not run omarchy plugin add
+  --skip-plugin      Do not install the bar plugin
   --from-source      Build with cargo instead of downloading a release
   -h, --help         This help
 EOF
@@ -128,41 +130,67 @@ Restart=on-failure
 RestartSec=2
 Environment=RUST_LOG=hearth=info
 Environment=HEARTH_ROLE=${ROLE}
-Environment=PATH=${BIN_DIR}:/usr/bin:/usr/local/bin
+Environment=PATH=${BIN_DIR}:/usr/share/omarchy/bin:/usr/bin:/usr/local/bin
 
 [Install]
 WantedBy=default.target
 EOF
   echo "→ wrote $unit (role=$ROLE)"
 
-  if command -v systemctl >/dev/null 2>&1; then
-    systemctl --user daemon-reload
-    systemctl --user enable --now hearthd.service
-    echo "→ hearthd.service enabled"
-  else
+  if ! command -v systemctl >/dev/null 2>&1; then
     echo "note: systemctl not found; start hearthd yourself from $BIN_DIR"
+    return
   fi
+  if [[ -z "${XDG_RUNTIME_DIR:-}" || ! -S "${XDG_RUNTIME_DIR}/bus" ]]; then
+    echo "note: no user systemd bus — unit is installed but not enabled"
+    echo "      after login: systemctl --user daemon-reload && systemctl --user enable --now hearthd.service"
+    return
+  fi
+  systemctl --user daemon-reload
+  if ! systemctl --user enable --now hearthd.service; then
+    echo "error: could not enable hearthd as a *user* unit" >&2
+    echo "       systemctl --user enable --now hearthd.service" >&2
+    exit 1
+  fi
+  # enable --now will not restart an already-running unit after a binary replace
+  systemctl --user restart hearthd.service
+  echo "→ hearthd.service enabled and running"
 }
 
 install_plugin() {
   if [[ "$SKIP_PLUGIN" -eq 1 ]]; then
     return
   fi
+
+  local dest="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
+  mkdir -p "$dest"
+  echo "→ installing plugin $PLUGIN_ID into $dest"
+  # Copy only the Omarchy plugin contract (not daemon/ or .git).
+  local f
+  for f in manifest.json Panel.qml HearthIcon.qml Model.js Service.qml; do
+    if [[ ! -f "$HERE/$f" ]]; then
+      echo "missing plugin file: $HERE/$f" >&2
+      exit 1
+    fi
+    install -m 0644 "$HERE/$f" "$dest/"
+  done
+
   if ! command -v omarchy >/dev/null 2>&1; then
-    echo "note: \`omarchy\` not on PATH — skip plugin add"
-    echo "      later: omarchy plugin add git@github.com:${REPO}.git --enable"
+    echo "note: \`omarchy\` not on PATH — plugin files are in place"
+    echo "      later: omarchy-shell shell rescanPlugins"
+    echo "             omarchy plugin enable $PLUGIN_ID --section right"
     return
   fi
 
-  local url="git@github.com:${REPO}.git"
-  if omarchy plugin list 2>/dev/null | grep -q "$PLUGIN_ID"; then
-    echo "→ plugin $PLUGIN_ID already installed, updating"
-    omarchy plugin update "$PLUGIN_ID" || true
-  else
-    echo "→ omarchy plugin add $url --enable"
-    omarchy plugin add "$url" --enable
+  omarchy-shell shell rescanPlugins >/dev/null 2>&1 || true
+  if ! omarchy plugin enable "$PLUGIN_ID" --section right --index 0; then
+    echo "note: plugin files installed; enable with:"
+    echo "      omarchy plugin enable $PLUGIN_ID --section right"
+    return
   fi
-  omarchy bar move "$PLUGIN_ID" --section right --index 0 2>/dev/null || true
+  omarchy bar move "$PLUGIN_ID" --section right --index 0 || {
+    echo "note: enabled $PLUGIN_ID but could not pin it on the right of the bar"
+  }
 }
 
 echo "Hearth $VERSION  role=$ROLE  prefix=$PREFIX"
@@ -187,5 +215,5 @@ echo
 echo "done."
 echo "  hearth status"
 if [[ "$ROLE" == "parent" ]]; then
-  echo "  hearth pair create     # then join from the kid laptop"
+  echo "  hearth pair create     # then join from the child system"
 fi
