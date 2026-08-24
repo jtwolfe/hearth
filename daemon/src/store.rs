@@ -1,7 +1,8 @@
 use crate::proto::{
-    apply_authority, apply_extra_for_date, ask_expired, ask_id_expired, merge_child_telemetry,
-    new_ask_id, Authority, ChatMessage, Device, Grant, Outbox, Pairing, PathKind, Role, Schedule,
-    Status, TimeAsk, Wire, SCHEMA_V2,
+    apply_authority, apply_extra_for_date, apply_override, ask_expired, ask_id_expired,
+    mark_override_used, merge_child_telemetry, new_ask_id, Authority, ChatMessage, Device, Grant,
+    Outbox, OverrideSpec, OverrideUsed, Pairing, PathKind, Role, Schedule, Status, TimeAsk, Wire,
+    SCHEMA_V2,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -357,19 +358,6 @@ impl Household {
         (ask_id, applied)
     }
 
-    /// Child inbound Authority extra. Drop pending asks only when extra increased.
-    pub fn apply_inbound_authority(&mut self, auth: &Authority) -> bool {
-        let before = self.self_device.extra_minutes;
-        apply_authority(&mut self.self_device, auth);
-        let increased = self.self_device.extra_minutes > before;
-        if increased {
-            for ob in self.outbox.values_mut() {
-                ob.asks.clear();
-            }
-        }
-        increased
-    }
-
     pub fn apply_inbound_deny(&mut self, from: &str, ask_id: &str) -> bool {
         let mut dropped = false;
         self.asks.retain(|a| {
@@ -518,10 +506,16 @@ impl Household {
         Ok(wire)
     }
 
-    /// Child: redeem locally. Queues `OverrideUsed` for the parent. Offline-ok.
+    /// Child: redeem locally. Queues `OverrideUsed { hash }` for the parent. Offline-ok.
     pub fn redeem_override(&mut self, code: &str) -> anyhow::Result<Option<(String, Wire)>> {
         crate::overrides::redeem(&mut self.self_device, code, chrono::Utc::now())?;
         let at = chrono::Utc::now().to_rfc3339();
+        let hash = self
+            .self_device
+            .r#override
+            .as_ref()
+            .map(|o| o.hash.clone())
+            .unwrap_or_default();
         let parent_id = self
             .peers
             .values()
@@ -533,8 +527,55 @@ impl Household {
         self.outbox
             .entry(parent_id.clone())
             .or_default()
-            .override_used = Some(at.clone());
-        Ok(Some((parent_id, Wire::OverrideUsed { at })))
+            .override_used = Some(OverrideUsed {
+            at: at.clone(),
+            hash: hash.clone(),
+        });
+        Ok(Some((parent_id, Wire::OverrideUsed { at, hash })))
+    }
+
+    /// Child inbound `Wire::Override` / Authority override. Drops a queued
+    /// `OverrideUsed` when the hash is a replacement code.
+    pub fn apply_inbound_override(&mut self, from: &str, spec: OverrideSpec) {
+        if apply_override(&mut self.self_device, spec) {
+            if let Some(ob) = self.outbox.get_mut(from) {
+                ob.override_used = None;
+            }
+        }
+    }
+
+    /// Child inbound Authority. Drop pending asks when extra increased.
+    /// Drop queued `OverrideUsed` on hash change or when the parent already
+    /// reflects `used`.
+    pub fn apply_inbound_authority(&mut self, from: &str, auth: Authority) -> bool {
+        let used = auth.r#override.as_ref().is_some_and(|o| o.used);
+        let prev = self.self_device.r#override.as_ref().map(|o| o.hash.clone());
+        let before = self.self_device.extra_minutes;
+        apply_authority(&mut self.self_device, &auth);
+        let now = self.self_device.r#override.as_ref().map(|o| o.hash.clone());
+        if prev != now || used {
+            if let Some(ob) = self.outbox.get_mut(from) {
+                ob.override_used = None;
+            }
+        }
+        let increased = self.self_device.extra_minutes > before;
+        if increased {
+            for ob in self.outbox.values_mut() {
+                ob.asks.clear();
+            }
+        }
+        increased
+    }
+
+    /// Parent inbound `OverrideUsed`. Ignores empty or mismatched hashes.
+    pub fn apply_inbound_override_used(&mut self, from: &str, hash: &str, at: String) -> bool {
+        let Some(peer) = self.peers.get_mut(from) else {
+            return false;
+        };
+        let Some(spec) = peer.r#override.as_mut() else {
+            return false;
+        };
+        mark_override_used(spec, hash, at)
     }
 }
 
@@ -1298,9 +1339,98 @@ mod tests {
         assert!(h.self_device.r#override.as_ref().unwrap().used);
         assert!(h.self_device.override_until.is_some());
         match wire {
-            Some((id, Wire::OverrideUsed { .. })) => assert_eq!(id, "parent"),
+            Some((id, Wire::OverrideUsed { hash, .. })) => {
+                assert_eq!(id, "parent");
+                assert_eq!(hash, minted.spec.hash);
+            }
             other => panic!("expected OverrideUsed, got {other:?}"),
         }
-        assert!(h.outbox.get("parent").unwrap().override_used.is_some());
+        let queued = h
+            .outbox
+            .get("parent")
+            .unwrap()
+            .override_used
+            .as_ref()
+            .unwrap();
+        assert_eq!(queued.hash, minted.spec.hash);
+    }
+
+    #[test]
+    fn override_used_wrong_hash_does_not_spend_new_code() {
+        let mut h = Household::new(Role::Parent, "p".into());
+        h.self_device.id = "parent".into();
+        h.self_device.role = Role::Parent;
+        let mut kid = h.self_device.clone();
+        kid.id = "aabbccddeeff0011".into();
+        kid.endpoint_id = kid.id.clone();
+        kid.role = Role::Child;
+        h.peers.insert(kid.id.clone(), kid);
+        h.generate_override("aabbccddeeff0011", 30, 86400).unwrap();
+        let hash_a = h
+            .peers
+            .get("aabbccddeeff0011")
+            .unwrap()
+            .r#override
+            .as_ref()
+            .unwrap()
+            .hash
+            .clone();
+        h.generate_override("aabbccddeeff0011", 30, 86400).unwrap();
+        let hash_b = h
+            .peers
+            .get("aabbccddeeff0011")
+            .unwrap()
+            .r#override
+            .as_ref()
+            .unwrap()
+            .hash
+            .clone();
+        assert_ne!(hash_a, hash_b);
+        assert!(!h.apply_inbound_override_used("aabbccddeeff0011", &hash_a, "t".into()));
+        let spec = h
+            .peers
+            .get("aabbccddeeff0011")
+            .unwrap()
+            .r#override
+            .as_ref()
+            .unwrap();
+        assert!(!spec.used, "stale OverrideUsed must not spend the new code");
+        assert!(h.apply_inbound_override_used("aabbccddeeff0011", &hash_b, "t".into()));
+        assert!(
+            h.peers
+                .get("aabbccddeeff0011")
+                .unwrap()
+                .r#override
+                .as_ref()
+                .unwrap()
+                .used
+        );
+    }
+
+    #[test]
+    fn inbound_override_new_hash_clears_stale_override_used() {
+        let mut h = Household::new(Role::Child, "c".into());
+        h.self_device.id = "aabbccddeeff0011".into();
+        h.self_device.endpoint_id = h.self_device.id.clone();
+        h.self_device.r#override = Some(crate::proto::OverrideSpec {
+            hash: "aaa".into(),
+            used: true,
+            ..Default::default()
+        });
+        h.outbox.entry("parent".into()).or_default().override_used =
+            Some(crate::proto::OverrideUsed {
+                at: "t".into(),
+                hash: "aaa".into(),
+            });
+        h.apply_inbound_override(
+            "parent",
+            crate::proto::OverrideSpec {
+                hash: "bbb".into(),
+                minutes: 30,
+                ..Default::default()
+            },
+        );
+        assert_eq!(h.self_device.r#override.as_ref().unwrap().hash, "bbb");
+        assert!(h.outbox.get("parent").unwrap().override_used.is_none());
     }
 }

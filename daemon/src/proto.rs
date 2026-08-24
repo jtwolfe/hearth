@@ -267,6 +267,15 @@ impl OverrideSpec {
     }
 }
 
+/// Child → parent: this hash was redeemed at `at` (RFC3339 UTC).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct OverrideUsed {
+    #[serde(default)]
+    pub at: String,
+    #[serde(default)]
+    pub hash: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct Grant {
     #[serde(default)]
@@ -340,7 +349,7 @@ pub struct Outbox {
     #[serde(default)]
     pub asks: Vec<TimeAsk>,
     #[serde(default)]
-    pub override_used: Option<String>,
+    pub override_used: Option<OverrideUsed>,
     #[serde(default)]
     pub update_push: bool,
     #[serde(default)]
@@ -381,8 +390,11 @@ impl Outbox {
                 from_name: a.from_name.clone(),
             });
         }
-        if let Some(at) = &self.override_used {
-            out.push(Wire::OverrideUsed { at: at.clone() });
+        if let Some(used) = &self.override_used {
+            out.push(Wire::OverrideUsed {
+                at: used.at.clone(),
+                hash: used.hash.clone(),
+            });
         }
         if self.update_push {
             out.push(Wire::UpdatePush);
@@ -653,6 +665,8 @@ pub enum Wire {
     },
     OverrideUsed {
         at: String,
+        #[serde(default)]
+        hash: String,
     },
 }
 
@@ -849,14 +863,20 @@ pub fn apply_authority(device: &mut Device, auth: &Authority) {
     }
     device.parent_lock = auth.parent_lock;
     if let Some(incoming) = &auth.r#override {
-        apply_override(device, incoming.clone());
+        let _ = apply_override(device, incoming.clone());
     }
     let _ = apply_extra_for_date(device, &auth.date_key, auth.extra_minutes);
 }
 
 /// Apply a parent override snapshot. Same hash keeps local `used` so a
 /// resync Authority cannot un-spend a redeemed code.
-pub fn apply_override(device: &mut Device, incoming: OverrideSpec) {
+/// Returns true when the stored hash changed (caller should drop a stale
+/// `outbox.override_used`).
+pub fn apply_override(device: &mut Device, incoming: OverrideSpec) -> bool {
+    let hash_changed = device
+        .r#override
+        .as_ref()
+        .is_none_or(|o| o.hash != incoming.hash);
     let keep_used = device
         .r#override
         .as_ref()
@@ -866,6 +886,19 @@ pub fn apply_override(device: &mut Device, incoming: OverrideSpec) {
         spec.used = true;
     }
     device.r#override = Some(spec);
+    hash_changed
+}
+
+/// Mark the current spec used only when `hash` matches. Empty/mismatched
+/// hashes are ignored so a replacement code is not spent by a stale
+/// `OverrideUsed`.
+pub fn mark_override_used(spec: &mut OverrideSpec, hash: &str, at: String) -> bool {
+    if hash.is_empty() || spec.hash != hash {
+        return false;
+    }
+    spec.used = true;
+    spec.used_at = Some(at);
+    true
 }
 
 pub fn apply_inbound_policy(device: &mut Device, revision: u64, schedule: Schedule) {
@@ -1407,5 +1440,47 @@ mod tests {
         let mut asks = Vec::new();
         merge_child_telemetry(&mut peer, &mut asks, None, &telem);
         assert!(peer.r#override.unwrap().acked);
+    }
+
+    #[test]
+    fn mark_override_used_requires_matching_hash() {
+        let mut spec = OverrideSpec {
+            hash: "aaaabbbb".into(),
+            used: false,
+            ..Default::default()
+        };
+        assert!(!mark_override_used(&mut spec, "", "t".into()));
+        assert!(!spec.used);
+        assert!(!mark_override_used(&mut spec, "ccccdddd", "t".into()));
+        assert!(!spec.used);
+        assert!(mark_override_used(&mut spec, "aaaabbbb", "t".into()));
+        assert!(spec.used);
+        assert_eq!(spec.used_at.as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn apply_override_reports_hash_change() {
+        let mut d = child_device();
+        d.r#override = Some(OverrideSpec {
+            hash: "aaa".into(),
+            ..Default::default()
+        });
+        assert!(!apply_override(
+            &mut d,
+            OverrideSpec {
+                hash: "aaa".into(),
+                minutes: 30,
+                ..Default::default()
+            },
+        ));
+        assert!(apply_override(
+            &mut d,
+            OverrideSpec {
+                hash: "bbb".into(),
+                minutes: 30,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(d.r#override.unwrap().hash, "bbb");
     }
 }

@@ -8,8 +8,7 @@ use hearth::notify;
 use hearth::pairing;
 use hearth::policy;
 use hearth::proto::{
-    apply_inbound_policy, apply_override, Authority, PathKind, Role, Rpc, RpcReply, Status, Wire,
-    SCHEMA_V2,
+    apply_inbound_policy, Authority, PathKind, Role, Rpc, RpcReply, Status, Wire, SCHEMA_V2,
 };
 use hearth::store::{self, Household, UpdatePushPlan};
 use hearth::updates;
@@ -687,20 +686,17 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         r#override,
                     } => {
                         if !local_is_parent {
-                            let override_used = r#override.as_ref().is_some_and(|o| o.used);
-                            let increased = g.household.apply_inbound_authority(&Authority {
-                                revision,
-                                schedule,
-                                parent_lock,
-                                extra_minutes,
-                                date_key,
-                                r#override,
-                            });
-                            if override_used {
-                                if let Some(ob) = g.household.outbox.get_mut(&id) {
-                                    ob.override_used = None;
-                                }
-                            }
+                            let increased = g.household.apply_inbound_authority(
+                                &id,
+                                Authority {
+                                    revision,
+                                    schedule,
+                                    parent_lock,
+                                    extra_minutes,
+                                    date_key,
+                                    r#override,
+                                },
+                            );
                             policy::evaluate(&mut g.household);
                             hint_overlay = true;
                             if increased {
@@ -833,8 +829,8 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         minutes,
                     } => {
                         if !local_is_parent {
-                            apply_override(
-                                &mut g.household.self_device,
+                            g.household.apply_inbound_override(
+                                &id,
                                 hearth::proto::OverrideSpec {
                                     hash,
                                     nonce,
@@ -847,12 +843,8 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         }
                         false
                     }
-                    Wire::OverrideUsed { at } => {
-                        if let Some(peer) = g.household.peers.get_mut(&id) {
-                            if let Some(spec) = peer.r#override.as_mut() {
-                                spec.used = true;
-                                spec.used_at = Some(at);
-                            }
+                    Wire::OverrideUsed { at, hash } => {
+                        if g.household.apply_inbound_override_used(&id, &hash, at) {
                             info!(peer = %id, "override used");
                         }
                         false
