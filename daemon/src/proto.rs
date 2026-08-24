@@ -838,19 +838,19 @@ fn denormalize_plan(device: &mut Device) {
 }
 
 /// Parent copies child-owned telemetry. Does not adopt schedule/lock/override/stored extra.
+/// `outbox` is always required so date-part rollover can `close_ask` even when
+/// the peer had no Grant/Deny/Ack entry yet.
 pub fn merge_child_telemetry(
     peer: &mut Device,
     asks: &mut Vec<TimeAsk>,
-    mut outbox: Option<&mut Outbox>,
+    outbox: &mut Outbox,
     telem: &Telemetry,
 ) {
     if peer.date_key.is_empty() {
         // First key after migrate / empty: adopt, do not zero extra.
         peer.date_key = telem.date_key.clone();
-        if let Some(ob) = outbox.as_mut() {
-            if let Some(auth) = &mut ob.authority {
-                auth.date_key = telem.date_key.clone();
-            }
+        if let Some(auth) = &mut outbox.authority {
+            auth.date_key = telem.date_key.clone();
         }
     } else if !same_schedule_date(&peer.date_key, &telem.date_key) {
         peer.date_key = telem.date_key.clone();
@@ -862,23 +862,19 @@ pub fn merge_child_telemetry(
             .map(|a| a.id.clone())
             .collect();
         asks.retain(|a| a.from != from);
-        if let Some(ob) = outbox.as_mut() {
-            for id in &dropped {
-                ob.close_ask(id);
-            }
-            ob.grants.clear();
-            if let Some(auth) = &mut ob.authority {
-                auth.extra_minutes = 0;
-                auth.date_key = telem.date_key.clone();
-            }
+        for id in &dropped {
+            outbox.close_ask(id);
+        }
+        outbox.grants.clear();
+        if let Some(auth) = &mut outbox.authority {
+            auth.extra_minutes = 0;
+            auth.date_key = telem.date_key.clone();
         }
     } else if peer.date_key != telem.date_key {
         // Same calendar date, wake suffix changed — keep extra.
         peer.date_key = telem.date_key.clone();
-        if let Some(ob) = outbox.as_mut() {
-            if let Some(auth) = &mut ob.authority {
-                auth.date_key = telem.date_key.clone();
-            }
+        if let Some(auth) = &mut outbox.authority {
+            auth.date_key = telem.date_key.clone();
         }
     }
 
@@ -918,19 +914,17 @@ pub fn merge_child_telemetry(
         }
         !drop
     });
-    if let Some(ob) = outbox {
-        for id in &dismissed {
-            ob.close_ask(id);
-        }
-        ob.grants.retain(|g| {
-            if let Some(id) = &g.ask_id {
-                !dismissed.iter().any(|d| d == id)
-            } else {
-                !(same_schedule_date(&g.date_key, &telem.date_key)
-                    && telem.extra_minutes >= g.extra_minutes)
-            }
-        });
+    for id in &dismissed {
+        outbox.close_ask(id);
     }
+    outbox.grants.retain(|g| {
+        if let Some(id) = &g.ask_id {
+            !dismissed.iter().any(|d| d == id)
+        } else {
+            !(same_schedule_date(&g.date_key, &telem.date_key)
+                && telem.extra_minutes >= g.extra_minutes)
+        }
+    });
 }
 
 pub fn encode_frame(msg: &Wire) -> anyhow::Result<Vec<u8>> {
@@ -1058,7 +1052,8 @@ mod tests {
         telem.app_title = Some("Firefox".into());
         telem.path = PathKind::Lan;
         let mut asks = Vec::new();
-        merge_child_telemetry(&mut peer, &mut asks, None, &telem);
+        let mut outbox = Outbox::default();
+        merge_child_telemetry(&mut peer, &mut asks, &mut outbox, &telem);
         assert_eq!(peer.schedule_revision, 5);
         assert!(peer.parent_lock);
         assert_eq!(peer.extra_minutes, 15);
@@ -1097,12 +1092,34 @@ mod tests {
             extra_minutes: 30,
             date_key: peer.date_key.clone(),
         });
-        merge_child_telemetry(&mut peer, &mut asks, Some(&mut outbox), &telem);
+        merge_child_telemetry(&mut peer, &mut asks, &mut outbox, &telem);
         assert_eq!(peer.date_key, "2026-08-25|07:00");
         assert_eq!(peer.extra_minutes, 0);
         assert!(asks.is_empty());
-        assert_eq!(outbox.authority.unwrap().extra_minutes, 0);
+        assert_eq!(outbox.authority.as_ref().unwrap().extra_minutes, 0);
         assert!(outbox.grants.is_empty());
+        assert!(outbox.ask_is_closed("a1"));
+    }
+
+    #[test]
+    fn date_part_rollover_closes_ungranted_ask_without_prior_outbox() {
+        let mut peer = child_device();
+        let mut asks = vec![TimeAsk {
+            id: "a1".into(),
+            from: peer.id.clone(),
+            from_name: "ada".into(),
+            minutes: 30,
+            granted_extra: None,
+            date_key: None,
+        }];
+        let mut outbox = Outbox::default();
+        let mut telem = peer.telemetry();
+        telem.date_key = "2026-08-25|07:00".into();
+        telem.extra_minutes = 0;
+        merge_child_telemetry(&mut peer, &mut asks, &mut outbox, &telem);
+        assert!(asks.is_empty());
+        assert!(outbox.ask_is_closed("a1"));
+        assert_eq!(peer.extra_minutes, 0);
     }
 
     #[test]
@@ -1133,7 +1150,7 @@ mod tests {
         let mut telem = peer.telemetry();
         telem.date_key = "2026-08-24|08:00".into();
         telem.extra_minutes = 0;
-        merge_child_telemetry(&mut peer, &mut asks, Some(&mut outbox), &telem);
+        merge_child_telemetry(&mut peer, &mut asks, &mut outbox, &telem);
         assert_eq!(peer.date_key, "2026-08-24|08:00");
         assert_eq!(peer.extra_minutes, 30);
         assert_eq!(asks.len(), 1);
@@ -1166,7 +1183,7 @@ mod tests {
         let mut telem = peer.telemetry();
         telem.date_key = "2026-08-24|07:00".into();
         telem.extra_minutes = 30;
-        merge_child_telemetry(&mut peer, &mut asks, Some(&mut outbox), &telem);
+        merge_child_telemetry(&mut peer, &mut asks, &mut outbox, &telem);
         assert_eq!(peer.date_key, "2026-08-24|07:00");
         assert_eq!(peer.extra_minutes, 30);
         assert!(asks.is_empty());
@@ -1203,7 +1220,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        merge_child_telemetry(&mut peer, &mut asks, Some(&mut outbox), &telem);
+        merge_child_telemetry(&mut peer, &mut asks, &mut outbox, &telem);
         assert!(asks.is_empty());
         assert_eq!(peer.extra_minutes, 30);
         assert!(outbox.grants.is_empty());

@@ -1,7 +1,7 @@
 use crate::proto::{
-    apply_authority, apply_extra_for_date, ask_expired, ask_id_expired, new_ask_id, Authority,
-    ChatMessage, Device, Grant, Outbox, Pairing, PathKind, Role, Schedule, Status, TimeAsk, Wire,
-    SCHEMA_V2,
+    apply_authority, apply_extra_for_date, ask_expired, ask_id_expired, merge_child_telemetry,
+    new_ask_id, Authority, ChatMessage, Device, Grant, Outbox, Pairing, PathKind, Role, Schedule,
+    Status, TimeAsk, Wire, SCHEMA_V2,
 };
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -298,6 +298,16 @@ impl Household {
         }
         self.asks.push(ask);
         true
+    }
+
+    /// Parent inbound child telemetry. Always `or_default`s that peer's outbox so
+    /// date-part rollover can close dropped ask ids with no Grant/Deny/Ack yet.
+    pub fn apply_child_telemetry(&mut self, from: &str, telem: &crate::proto::Telemetry) {
+        let Some(peer) = self.peers.get_mut(from) else {
+            return;
+        };
+        let ob = self.outbox.entry(from.to_string()).or_default();
+        merge_child_telemetry(peer, &mut self.asks, ob, telem);
     }
 
     pub fn apply_grant_ack(&mut self, from: &str, ask_id: &str) {
@@ -922,11 +932,30 @@ mod tests {
         let mut peer = h.peers.get("child").unwrap().clone();
         let mut asks = std::mem::take(&mut h.asks);
         let mut ob = h.outbox.remove("child").unwrap_or_default();
-        crate::proto::merge_child_telemetry(&mut peer, &mut asks, Some(&mut ob), &telem);
+        crate::proto::merge_child_telemetry(&mut peer, &mut asks, &mut ob, &telem);
         h.peers.insert("child".into(), peer);
         h.asks = asks;
         h.outbox.insert("child".into(), ob);
         assert!(h.asks.is_empty(), "echo must still dismiss after replay");
+        assert!(h.outbox.get("child").unwrap().ask_is_closed(&id));
+        assert!(!h.ingest_ask("child", id, 30, "ada".into()));
+        assert!(h.asks.is_empty());
+    }
+
+    #[test]
+    fn date_rollover_without_outbox_does_not_resurrect_ask() {
+        let mut h = parent_with_child();
+        let id = fresh_ask_id("0001");
+        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert!(
+            !h.outbox.contains_key("child"),
+            "ingest_ask must not create an outbox"
+        );
+        let mut telem = h.peers.get("child").unwrap().telemetry();
+        telem.date_key = "2026-08-25|07:00".into();
+        telem.extra_minutes = 0;
+        h.apply_child_telemetry("child", &telem);
+        assert!(h.asks.is_empty());
         assert!(h.outbox.get("child").unwrap().ask_is_closed(&id));
         assert!(!h.ingest_ask("child", id, 30, "ada".into()));
         assert!(h.asks.is_empty());

@@ -8,8 +8,7 @@ use hearth::notify;
 use hearth::pairing;
 use hearth::policy;
 use hearth::proto::{
-    apply_inbound_policy, merge_child_telemetry, Authority, PathKind, Role, Rpc, RpcReply, Status,
-    Wire, SCHEMA_V2,
+    apply_inbound_policy, Authority, PathKind, Role, Rpc, RpcReply, Status, Wire, SCHEMA_V2,
 };
 use hearth::store::{self, Household, UpdatePushPlan};
 use hearth::updates;
@@ -880,12 +879,8 @@ fn apply_telem(
     local_is_parent: bool,
 ) {
     if local_is_parent {
-        let household = &mut g.household;
-        if let Some(peer) = household.peers.get_mut(id) {
-            let outbox = household.outbox.get_mut(id);
-            merge_child_telemetry(peer, &mut household.asks, outbox, telem);
-        }
-        if let Some(peer) = household.peers.get_mut(id) {
+        g.household.apply_child_telemetry(id, telem);
+        if let Some(peer) = g.household.peers.get_mut(id) {
             peer.set_path(path);
         }
     } else if let Some(peer) = g.household.peers.get_mut(id) {
