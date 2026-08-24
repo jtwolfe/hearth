@@ -966,4 +966,56 @@ mod tests {
         assert_eq!(idle_used, 0);
         assert!(!idle_h.self_device.locked);
     }
+
+    #[test]
+    fn grant_while_cap_locked_unlocks_iff_extra_applied() {
+        let now = local(2026, 8, 24, 12, 0);
+        let mut h = child_at(now);
+        for day in h.self_device.schedule.weekdays.days_mut() {
+            day.bedtime.clear();
+            day.windows.clear();
+            day.cap_minutes = 120;
+        }
+        h.self_device.minutes_today = 120;
+        h.self_device.extra_minutes = 0;
+        evaluate_at(&mut h, now);
+        assert!(h.self_device.locked);
+        assert_eq!(h.self_device.lock_reason.as_deref(), Some(lock::REASON_CAP));
+
+        let key = h.self_device.date_key.clone();
+        assert!(crate::proto::apply_extra_for_date(
+            &mut h.self_device,
+            &key,
+            30
+        ));
+        evaluate_at(&mut h, now);
+        assert!(!h.self_device.locked);
+        assert!(!h.self_device.parent_lock);
+
+        h.self_device.extra_minutes = 0;
+        h.self_device.parent_lock = true;
+        evaluate_at(&mut h, now);
+        assert!(crate::proto::apply_extra_for_date(
+            &mut h.self_device,
+            &key,
+            30
+        ));
+        evaluate_at(&mut h, now);
+        assert!(h.self_device.parent_lock);
+        assert!(h.self_device.locked);
+
+        h.self_device.parent_lock = false;
+        h.self_device.extra_minutes = 0;
+        evaluate_at(&mut h, now);
+        assert!(h.self_device.locked);
+        assert!(!crate::proto::apply_extra_for_date(
+            &mut h.self_device,
+            "2026-08-23|07:00",
+            30
+        ));
+        evaluate_at(&mut h, now);
+        assert_eq!(h.self_device.extra_minutes, 0);
+        assert!(h.self_device.locked);
+        assert_eq!(h.self_device.lock_reason.as_deref(), Some(lock::REASON_CAP));
+    }
 }

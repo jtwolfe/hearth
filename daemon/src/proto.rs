@@ -1,5 +1,8 @@
-use chrono::{Datelike, NaiveDate, Weekday};
+use chrono::{DateTime, Datelike, NaiveDate, TimeZone, Utc, Weekday};
 use serde::{Deserialize, Serialize};
+
+/// Pending asks expire after 30 minutes (parent card and child outbox).
+pub const ASK_TTL_MINUTES: i64 = 30;
 
 pub const ALPN: &[u8] = b"hearth/1";
 pub const SOCKET_NAME: &str = "hearthd.sock";
@@ -432,6 +435,47 @@ pub struct TimeAsk {
     pub date_key: Option<String>,
 }
 
+impl TimeAsk {
+    pub fn new(id: String, from: String, from_name: String, minutes: u32) -> Self {
+        Self {
+            id,
+            from,
+            from_name,
+            minutes,
+            granted_extra: None,
+            date_key: None,
+        }
+    }
+}
+
+/// `ask-{unix_ms}-{rand}` (also accepts `ask-{unix_secs}`).
+pub fn new_ask_id() -> String {
+    format!(
+        "ask-{}-{:04x}",
+        Utc::now().timestamp_millis(),
+        rand::random::<u16>()
+    )
+}
+
+pub fn parse_ask_time(ask: &TimeAsk) -> Option<DateTime<Utc>> {
+    let rest = ask.id.strip_prefix("ask-")?;
+    let num = rest.split('-').next()?;
+    let n: i64 = num.parse().ok()?;
+    let secs = if n.abs() > 1_000_000_000_000 {
+        n / 1000
+    } else {
+        n
+    };
+    Utc.timestamp_opt(secs, 0).single()
+}
+
+pub fn ask_expired(ask: &TimeAsk, now: DateTime<Utc>) -> bool {
+    let Some(at) = parse_ask_time(ask) else {
+        return false;
+    };
+    now.signed_duration_since(at) >= chrono::Duration::minutes(ASK_TTL_MINUTES)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Pairing {
     #[serde(default)]
@@ -562,6 +606,11 @@ pub enum Rpc {
     Grant {
         id: String,
         minutes: u32,
+        #[serde(default)]
+        ask_id: Option<String>,
+    },
+    Deny {
+        ask_id: String,
     },
     Lock {
         id: String,
@@ -1079,7 +1128,7 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_echo_dismisses_ask() {
+    fn ask_dismisses_on_extra_echo_without_grant_ack() {
         let mut peer = child_device();
         peer.extra_minutes = 30;
         let mut asks = vec![TimeAsk {
@@ -1141,6 +1190,22 @@ mod tests {
         ob.on_update_result();
         assert!(!ob.update_push);
         assert!(ob.frames().is_empty());
+    }
+
+    #[test]
+    fn ask_expired_after_30_minutes() {
+        let old = Utc::now() - chrono::Duration::minutes(31);
+        let ask = TimeAsk::new(
+            format!("ask-{}-abcd", old.timestamp_millis()),
+            "child".into(),
+            "ada".into(),
+            30,
+        );
+        assert!(ask_expired(&ask, Utc::now()));
+        let fresh = TimeAsk::new(new_ask_id(), "child".into(), "ada".into(), 30);
+        assert!(!ask_expired(&fresh, Utc::now()));
+        let unknown = TimeAsk::new("not-an-ask".into(), "child".into(), "ada".into(), 30);
+        assert!(!ask_expired(&unknown, Utc::now()));
     }
 
     #[test]

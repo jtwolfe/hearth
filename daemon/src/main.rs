@@ -4,11 +4,12 @@ use hearth::lan;
 use hearth::lock;
 use hearth::mesh::{self, MeshEvent, MeshHandle};
 use hearth::migrate;
+use hearth::notify;
 use hearth::pairing;
 use hearth::policy;
 use hearth::proto::{
-    apply_authority, apply_inbound_policy, merge_child_telemetry, Authority, PathKind, Role, Rpc,
-    RpcReply, Status, TimeAsk, Wire, SCHEMA_V2,
+    apply_inbound_policy, merge_child_telemetry, Authority, PathKind, Role, Rpc, RpcReply, Status,
+    Wire, SCHEMA_V2,
 };
 use hearth::store::{self, Household, UpdatePushPlan};
 use hearth::updates;
@@ -128,6 +129,9 @@ async fn main() -> anyhow::Result<()> {
                 (None, false)
             };
             let mut g = overlay_app.lock().await;
+            if expire_asks(&mut g) {
+                persist(&g.household);
+            }
             if is_child {
                 let was_locked = g.household.self_device.locked;
                 let changed = policy::evaluate(&mut g.household);
@@ -249,6 +253,16 @@ fn expire_pairing(g: &mut App) -> bool {
     }
 }
 
+fn expire_asks(g: &mut App) -> bool {
+    g.household.expire_asks(chrono::Utc::now())
+}
+
+fn dispatch_notifies(notes: Vec<(String, String, notify::Urgency)>) {
+    for (headline, body, urgency) in notes {
+        notify::spawn(headline, body, urgency, Some(notify::PANEL_EXEC.into()));
+    }
+}
+
 fn peer_ids(h: &Household) -> BTreeSet<EndpointId> {
     h.peers
         .keys()
@@ -305,6 +319,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
 
     let mut g = app.lock().await;
     let expired = expire_pairing(&mut g);
+    let _ = expire_asks(&mut g);
     let mesh = g.mesh.clone();
     let result: anyhow::Result<()> = match rpc {
         Rpc::Status => Ok(()),
@@ -315,16 +330,52 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         | Rpc::UpdatePush { .. } => {
             unreachable!("pairing and update-push rpcs are handled separately")
         }
-        Rpc::Grant { id, minutes } => {
-            if let Some(msg) = g.household.grant_to_peer(&id, minutes) {
-                if let Some(to) = parse_eid(&id) {
+        Rpc::Grant {
+            id,
+            minutes,
+            ask_id,
+        } => {
+            let is_self = id == g.household.self_device.id;
+            match g.household.grant_to_peer(&id, minutes, ask_id) {
+                Ok(msg) => {
+                    if let Wire::Grant {
+                        extra_minutes,
+                        date_key,
+                        ask_id,
+                    } = &msg
+                    {
+                        info!(
+                            extra_minutes,
+                            date_key = %date_key,
+                            ask = ask_id.as_deref().unwrap_or("-"),
+                            "grant"
+                        );
+                    }
+                    if let Some(to) = parse_eid(&id) {
+                        if to != g.mesh.id() {
+                            outgoing = Some((to, msg));
+                        }
+                    }
+                    if is_self {
+                        policy::evaluate(&mut g.household);
+                        hint_overlay = true;
+                    }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Rpc::Deny { ask_id } => match g.household.deny_ask(&ask_id) {
+            Ok((peer, msg)) => {
+                if let Some(to) = parse_eid(&peer) {
                     if to != g.mesh.id() {
                         outgoing = Some((to, msg));
                     }
                 }
+                Ok(())
             }
-            Ok(())
-        }
+            Err(e) => Err(e),
+        },
         Rpc::Lock { id } => {
             let is_self = id == g.household.self_device.id;
             if let Some(msg) = g.household.set_parent_lock(&id, true) {
@@ -355,45 +406,24 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             hint_overlay = is_self;
             Ok(())
         }
-        Rpc::Ask { minutes } => {
-            let from = g.household.self_device.id.clone();
-            let from_name = g.household.self_device.name.clone();
-            let ask = TimeAsk {
-                id: format!("ask-{}", chrono::Utc::now().timestamp()),
-                from,
-                from_name: from_name.clone(),
-                minutes,
-                granted_extra: None,
-                date_key: None,
-            };
-            g.household.asks.push(ask.clone());
-            if matches!(g.household.role, Role::Child) {
-                if let Some(parent) = g
-                    .household
-                    .peers
-                    .values()
-                    .find(|d| matches!(d.role, Role::Parent))
-                    .cloned()
-                {
-                    g.household
-                        .outbox
-                        .entry(parent.id.clone())
-                        .or_default()
-                        .replace_ask(ask.clone());
-                    if let Some(to) = parse_eid(&parent.id) {
+        Rpc::Ask { minutes } => match g.household.queue_child_ask(minutes) {
+            Ok((parent_id, ask)) => {
+                if let Some(to) = parse_eid(&parent_id) {
+                    if to != g.mesh.id() {
                         outgoing = Some((
                             to,
                             Wire::Ask {
                                 id: ask.id,
                                 minutes: ask.minutes,
-                                from_name,
+                                from_name: ask.from_name,
                             },
                         ));
                     }
                 }
+                Ok(())
             }
-            Ok(())
-        }
+            Err(e) => Err(e),
+        },
         Rpc::PolicySet {
             id,
             limit,
@@ -566,8 +596,10 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
             let mut refresh_peers = false;
             let mut hint_overlay = false;
             let mut apply_update_from: Option<EndpointId> = None;
+            let mut notes: Vec<(String, String, notify::Urgency)> = Vec::new();
             let flush = {
                 let mut g = app.lock().await;
+                let _ = expire_asks(&mut g);
                 let local_is_parent = matches!(g.household.role, Role::Parent);
                 let flush = match msg {
                     Wire::Hello { telem } => {
@@ -593,19 +625,26 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         r#override,
                     } => {
                         if !local_is_parent {
-                            apply_authority(
-                                &mut g.household.self_device,
-                                &Authority {
-                                    revision,
-                                    schedule,
-                                    parent_lock,
-                                    extra_minutes,
-                                    date_key,
-                                    r#override,
-                                },
-                            );
+                            let increased = g.household.apply_inbound_authority(&Authority {
+                                revision,
+                                schedule,
+                                parent_lock,
+                                extra_minutes,
+                                date_key,
+                                r#override,
+                            });
                             policy::evaluate(&mut g.household);
                             hint_overlay = true;
+                            if increased {
+                                notes.push((
+                                    "Hearth".into(),
+                                    format!(
+                                        "You have {} extra minutes today",
+                                        g.household.self_device.extra_minutes
+                                    ),
+                                    notify::Urgency::Normal,
+                                ));
+                            }
                         }
                         false
                     }
@@ -623,16 +662,28 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         date_key,
                     } => {
                         if !local_is_parent {
-                            if let Some(ask_id) = g.household.apply_inbound_grant(
+                            let before = g.household.self_device.extra_minutes;
+                            let (ack, applied) = g.household.apply_inbound_grant(
                                 &id,
                                 ask_id,
                                 extra_minutes,
                                 &date_key,
-                            ) {
+                            );
+                            if let Some(ask_id) = ack {
                                 follow_up.push((from, Wire::GrantAck { ask_id }));
                             }
                             policy::evaluate(&mut g.household);
                             hint_overlay = true;
+                            if applied && g.household.self_device.extra_minutes > before {
+                                notes.push((
+                                    "Hearth".into(),
+                                    format!(
+                                        "You have {} extra minutes today",
+                                        g.household.self_device.extra_minutes
+                                    ),
+                                    notify::Urgency::Normal,
+                                ));
+                            }
                         }
                         false
                     }
@@ -644,9 +695,12 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         false
                     }
                     Wire::Deny { ask_id } => {
-                        g.household.asks.retain(|a| a.id != ask_id);
-                        if let Some(ob) = g.household.outbox.get_mut(&id) {
-                            ob.asks.retain(|a| a.id != ask_id);
+                        if g.household.apply_inbound_deny(&id, &ask_id) {
+                            notes.push((
+                                "Hearth".into(),
+                                "not this time".into(),
+                                notify::Urgency::Normal,
+                            ));
                         }
                         false
                     }
@@ -664,15 +718,18 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         from_name,
                     } => {
                         if local_is_parent {
-                            g.household.asks.retain(|a| a.from != id);
-                            g.household.asks.push(TimeAsk {
-                                id: ask_id,
-                                from: id.clone(),
-                                from_name,
-                                minutes,
-                                granted_extra: None,
-                                date_key: None,
-                            });
+                            let name = if from_name.is_empty() {
+                                id.clone()
+                            } else {
+                                from_name.clone()
+                            };
+                            if g.household.ingest_ask(&id, ask_id, minutes, from_name) {
+                                notes.push((
+                                    "Hearth".into(),
+                                    format!("{name} asked for {minutes} more minutes"),
+                                    notify::Urgency::Normal,
+                                ));
+                            }
                         }
                         false
                     }
@@ -813,6 +870,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     let _ = mesh.send(from, Wire::UpdateResult { ok, error }).await;
                 });
             }
+            dispatch_notifies(notes);
         }
     }
 }
