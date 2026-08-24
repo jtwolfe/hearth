@@ -27,6 +27,8 @@ struct App {
     last_day: u32,
     mesh_ready: bool,
     last_overlay_hint: Instant,
+    overlay_hint_gen: u64,
+    overlay_hints: lock::OverlayHintTx,
 }
 
 #[tokio::main]
@@ -78,6 +80,8 @@ async fn main() -> anyhow::Result<()> {
         last_overlay_hint: Instant::now()
             .checked_sub(lock::OVERLAY_HINT_EVERY)
             .unwrap_or_else(Instant::now),
+        overlay_hint_gen: 0,
+        overlay_hints: lock::OverlayHintTx::start(),
     }));
 
     let online_app = app.clone();
@@ -124,9 +128,7 @@ async fn main() -> anyhow::Result<()> {
             screen_time::tick(&mut app.household, idle, focus);
             app.household.self_device.update_available = update_available;
             persist(&app.household);
-            let hint = take_overlay_hint(app, false);
-            drop(g);
-            spawn_overlay_hint(hint);
+            take_overlay_hint(app, false);
         }
     });
 
@@ -136,11 +138,8 @@ async fn main() -> anyhow::Result<()> {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
         loop {
             interval.tick().await;
-            let hint = {
-                let mut g = overlay_app.lock().await;
-                take_overlay_hint(&mut g, false)
-            };
-            spawn_overlay_hint(hint);
+            let mut g = overlay_app.lock().await;
+            take_overlay_hint(&mut g, false);
         }
     });
 
@@ -410,13 +409,10 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     };
 
     persist(&g.household);
-    let hint = if hint_overlay {
-        take_overlay_hint(&mut g, true)
-    } else {
-        None
-    };
+    if hint_overlay {
+        take_overlay_hint(&mut g, true);
+    }
     drop(g);
-    spawn_overlay_hint(hint);
 
     if expired {
         let _ = mesh.set_pairing(false, None).await;
@@ -528,7 +524,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
             let mut follow_up: Vec<(EndpointId, Wire)> = Vec::new();
             let mut refresh_peers = false;
             let mut hint_overlay = false;
-            let (flush, hint) = {
+            let flush = {
                 let mut g = app.lock().await;
                 let local_is_parent = matches!(g.household.role, Role::Parent);
                 let flush = match msg {
@@ -723,14 +719,11 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     }
                 };
                 persist(&g.household);
-                let hint = if hint_overlay {
-                    take_overlay_hint(&mut g, true)
-                } else {
-                    None
-                };
-                (flush, hint)
+                if hint_overlay {
+                    take_overlay_hint(&mut g, true);
+                }
+                flush
             };
-            spawn_overlay_hint(hint);
             if flush {
                 flush_outbox(app, &id).await;
             }
@@ -1033,31 +1026,25 @@ async fn pairing_maintenance_loop(app: Arc<Mutex<App>>) {
     }
 }
 
-fn take_overlay_hint(g: &mut App, force: bool) -> Option<(bool, String)> {
+fn take_overlay_hint(g: &mut App, force: bool) {
     if !matches!(g.household.role, Role::Child) {
-        return None;
+        return;
     }
     let locked = g.household.self_device.locked;
     if !lock::should_reassert_hint(g.last_overlay_hint.elapsed(), locked, force) {
-        return None;
+        return;
     }
     g.last_overlay_hint = Instant::now();
-    Some((
+    g.overlay_hint_gen = g.overlay_hint_gen.saturating_add(1);
+    g.overlay_hints.enqueue(lock::OverlayHint {
         locked,
-        g.household
+        reason: g
+            .household
             .self_device
             .lock_reason
             .clone()
             .unwrap_or_default(),
-    ))
-}
-
-fn spawn_overlay_hint(hint: Option<(bool, String)>) {
-    let Some((locked, reason)) = hint else {
-        return;
-    };
-    tokio::task::spawn_blocking(move || {
-        let _ = lock::apply_overlay_hint(locked, &reason);
+        gen: g.overlay_hint_gen,
     });
 }
 
