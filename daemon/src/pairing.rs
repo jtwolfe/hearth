@@ -58,9 +58,17 @@ pub fn ticket(endpoint_id: &str, code: &str) -> String {
     )
 }
 
-pub fn parse_ticket(s: &str) -> anyhow::Result<(String, String)> {
+fn ticket_body(s: &str) -> Option<&str> {
     let s = s.trim();
-    let Some(rest) = s.strip_prefix("hearth1:") else {
+    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("hearth1:") {
+        Some(&s[8..])
+    } else {
+        None
+    }
+}
+
+pub fn parse_ticket(s: &str) -> anyhow::Result<(String, String)> {
+    let Some(rest) = ticket_body(s) else {
         bail!("ticket must start with hearth1:");
     };
     let Some((endpoint_id, code)) = rest.rsplit_once(':') else {
@@ -77,7 +85,7 @@ pub fn parse_join(s: &str) -> anyhow::Result<JoinInput> {
     if s.is_empty() {
         bail!("code or ticket required");
     }
-    if s.len() >= 8 && s[..8].eq_ignore_ascii_case("hearth1:") {
+    if ticket_body(s).is_some() {
         let (endpoint_id, code) = parse_ticket(s)?;
         if code.len() != 6 {
             bail!("malformed ticket");
@@ -167,6 +175,23 @@ pub fn record_guest(p: &mut Pairing, from: &str, name: Option<String>) {
     }
 }
 
+/// First guest wins. Returns false when a *different* endpoint already occupies guest_*.
+pub fn record_guest_if_vacant(p: &mut Pairing, from: &str, name: Option<String>) -> bool {
+    if let Some(existing) = p.guest_id.as_deref().or(p.guest_endpoint.as_deref()) {
+        if existing != from {
+            return false;
+        }
+        if p.guest_name.as_deref().unwrap_or("").trim().is_empty() {
+            if let Some(n) = name.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+                p.guest_name = Some(n);
+            }
+        }
+        return true;
+    }
+    record_guest(p, from, name);
+    true
+}
+
 pub fn short_id(id: &str) -> String {
     id.chars().take(8).collect()
 }
@@ -209,7 +234,7 @@ pub async fn join_parent(
         JoinInput::Ticket { endpoint_id, code } => {
             let to = EndpointId::from_str(&endpoint_id)
                 .map_err(|_| anyhow::anyhow!("malformed ticket"))?;
-            mesh.send_sync(
+            mesh.send_pair_ack(
                 to,
                 Wire::PairAck {
                     code: code.clone(),
@@ -233,7 +258,7 @@ pub async fn join_parent(
             }
             let to =
                 EndpointId::from_str(&offer.endpoint_id).map_err(|_| anyhow::anyhow!(LAN_MISS))?;
-            mesh.send_sync(
+            mesh.send_pair_ack(
                 to,
                 Wire::PairAck {
                     code: code.clone(),
@@ -288,6 +313,16 @@ mod tests {
         assert!(parse_ticket("K7M-P2Q").is_err());
         assert!(parse_ticket("hearth1:only-one-part").is_err());
         assert!(parse_ticket("hearth1::k7mp2q").is_err());
+        let (id, code) = parse_ticket("HEARTH1:abcdeff012:k7mp2q").unwrap();
+        assert_eq!(id, "abcdeff012");
+        assert_eq!(code, "K7MP2Q");
+        match parse_join("HEARTH1:abcdeff012:K7M-P2Q").unwrap() {
+            JoinInput::Ticket { endpoint_id, code } => {
+                assert_eq!(endpoint_id, "abcdeff012");
+                assert_eq!(code, "K7MP2Q");
+            }
+            JoinInput::Code(_) => panic!("uppercase prefix must still be a ticket"),
+        }
     }
 
     #[test]
@@ -329,6 +364,26 @@ mod tests {
         assert_eq!(guest_label(&p), "abcdef01");
         record_guest(&mut p, "abcdef0123456789deadbeef", Some("Ada".into()));
         assert_eq!(guest_label(&p), "Ada");
+    }
+
+    #[test]
+    fn first_guest_wins() {
+        let mut p = mint("parent");
+        assert!(record_guest_if_vacant(
+            &mut p,
+            "child-a",
+            Some("Ada".into())
+        ));
+        assert_eq!(p.guest_id.as_deref(), Some("child-a"));
+        assert!(!record_guest_if_vacant(
+            &mut p,
+            "child-b",
+            Some("Bea".into())
+        ));
+        assert_eq!(p.guest_id.as_deref(), Some("child-a"));
+        assert_eq!(p.guest_name.as_deref(), Some("Ada"));
+        assert!(record_guest_if_vacant(&mut p, "child-a", None));
+        assert_eq!(p.guest_name.as_deref(), Some("Ada"));
     }
 
     #[test]
@@ -492,6 +547,21 @@ mod tests {
             Some(v) => std::env::set_var("HEARTH_LAN_PORT", v),
             None => std::env::remove_var("HEARTH_LAN_PORT"),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ticket_join_rejected_when_parent_not_pairing() {
+        let (parent, mut _parent_ev, child, mut _child_ev) = mesh::bind_memory_pair().await;
+        let ticket = ticket(&parent.id_hex(), "K7M-P2Q");
+        let err = join_parent(&child, test_device("guest"), &ticket)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("pairing rejected"),
+            "deny must not look like a successful join: {err}"
+        );
+        parent.shutdown().await;
+        child.shutdown().await;
     }
 
     #[tokio::test]
