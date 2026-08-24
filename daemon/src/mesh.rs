@@ -589,6 +589,8 @@ async fn peer_loop(
             }
         };
 
+        last_seen = Instant::now();
+        down = false;
         let path = path_kind(&endpoint, id).await;
         info!(peer = %id, path = ?path, "mesh connected");
         let _ = events.send(MeshEvent::PathChanged { from: id, path }).await;
@@ -728,26 +730,31 @@ async fn run_session(conn: &Connection, initiator: bool, ctx: SessionCtx<'_>) ->
             Ok(o) => o,
             Err(end) => return end,
         };
+        pending.push_front(first);
         let (mut send, recv) = match conn.open_bi().await {
             Ok(p) => p,
             Err(e) => {
-                nack(first.ack, format!("open_bi: {e}"));
+                if let Some(first) = pending.pop_front() {
+                    nack(first.ack, format!("open_bi: {e}"));
+                }
                 return SessionEnd::Error;
             }
         };
-        if let Err(e) = send.write_all(&first.bytes).await {
-            nack(first.ack, format!("write: {e}"));
+        if let Err(e) = write_all_pending(&mut send, pending).await {
+            debug!(peer = %id, "write pending: {e:#}");
             return SessionEnd::Error;
-        }
-        if let Some(ack) = first.ack {
-            let _ = ack.send(Ok(()));
         }
         (send, recv)
     } else {
-        match conn.accept_bi().await {
+        let (mut send, recv) = match conn.accept_bi().await {
             Ok(p) => p,
             Err(_) => return SessionEnd::Error,
+        };
+        if let Err(e) = write_all_pending(&mut send, pending).await {
+            debug!(peer = %id, "write pending: {e:#}");
+            return SessionEnd::Error;
         }
+        (send, recv)
     };
 
     let mut reader = FrameReader::new(recv);
@@ -804,6 +811,22 @@ async fn run_session(conn: &Connection, initiator: bool, ctx: SessionCtx<'_>) ->
     }
 }
 
+async fn write_all_pending(
+    send: &mut SendStream,
+    pending: &mut VecDeque<Out>,
+) -> anyhow::Result<()> {
+    while let Some(out) = pending.pop_front() {
+        if let Err(e) = send.write_all(&out.bytes).await {
+            nack(out.ack, format!("write: {e}"));
+            return Err(anyhow::anyhow!("write: {e}"));
+        }
+        if let Some(ack) = out.ack {
+            let _ = ack.send(Ok(()));
+        }
+    }
+    Ok(())
+}
+
 async fn reopen_stream(
     conn: &Connection,
     initiator: bool,
@@ -811,27 +834,22 @@ async fn reopen_stream(
     send: &mut SendStream,
 ) -> anyhow::Result<RecvStream> {
     if initiator {
-        let first = pending
-            .pop_front()
-            .ok_or_else(|| anyhow::anyhow!("half-close with empty queue"))?;
+        if pending.is_empty() {
+            anyhow::bail!("half-close with empty queue");
+        }
         let (mut new_send, recv) = conn
             .open_bi()
             .await
             .map_err(|e| anyhow::anyhow!("reopen open_bi: {e}"))?;
-        if let Err(e) = new_send.write_all(&first.bytes).await {
-            nack(first.ack, format!("write: {e}"));
-            return Err(anyhow::anyhow!("reopen write: {e}"));
-        }
-        if let Some(ack) = first.ack {
-            let _ = ack.send(Ok(()));
-        }
+        write_all_pending(&mut new_send, pending).await?;
         *send = new_send;
         Ok(recv)
     } else {
-        let (new_send, recv) = conn
+        let (mut new_send, recv) = conn
             .accept_bi()
             .await
             .map_err(|e| anyhow::anyhow!("reopen accept_bi: {e}"))?;
+        write_all_pending(&mut new_send, pending).await?;
         *send = new_send;
         Ok(recv)
     }
@@ -1128,6 +1146,66 @@ mod tests {
             matches!(e, MeshEvent::Recv { msg: Wire::Heartbeat { telem }, .. } if telem.minutes_today == 2)
         })
         .await;
+        a.shutdown().await;
+        b.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acceptor_drains_pending_send_sync() {
+        let lookup = MemoryLookup::new();
+        let a_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .address_lookup(lookup.clone())
+            .alpns(vec![ALPN.to_vec()])
+            .secret_key(SecretKey::generate())
+            .bind()
+            .await
+            .expect("bind a");
+        let b_ep = Endpoint::builder(presets::Minimal)
+            .relay_mode(RelayMode::Disabled)
+            .address_lookup(lookup.clone())
+            .alpns(vec![ALPN.to_vec()])
+            .secret_key(SecretKey::generate())
+            .bind()
+            .await
+            .expect("bind b");
+        for _ in 0..50 {
+            if !a_ep.addr().addrs.is_empty() && !b_ep.addr().addrs.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        lookup.add_endpoint_info(a_ep.addr());
+        let (a, mut a_ev) = spawn_mesh(a_ep);
+        let (b, mut b_ev) = spawn_mesh(b_ep);
+        let mut a_peers = BTreeSet::new();
+        a_peers.insert(b.id());
+        a.set_peers(a_peers).await.unwrap();
+        let mut b_peers = BTreeSet::new();
+        b_peers.insert(a.id());
+        b.set_peers(b_peers).await.unwrap();
+
+        let a_send = a.clone();
+        let b_id = b.id();
+        let pending = tokio::spawn(async move { a_send.send_sync(b_id, hb(1)).await });
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        lookup.add_endpoint_info(b.endpoint().addr());
+        b.send_sync(a.id(), hb(2)).await.expect("b dials first");
+        pending
+            .await
+            .expect("join")
+            .expect("acceptor must ack queued SendSync");
+
+        recv_until(&mut b_ev, |e| {
+            matches!(e, MeshEvent::Recv { msg: Wire::Heartbeat { telem }, .. } if telem.minutes_today == 1)
+        })
+        .await;
+        recv_until(&mut a_ev, |e| {
+            matches!(e, MeshEvent::Recv { msg: Wire::Heartbeat { telem }, .. } if telem.minutes_today == 2)
+        })
+        .await;
+
         a.shutdown().await;
         b.shutdown().await;
     }

@@ -5,8 +5,8 @@ use hearth::mesh::{self, MeshEvent, MeshHandle};
 use hearth::migrate;
 use hearth::pairing;
 use hearth::proto::{
-    apply_authority, apply_extra_for_date, merge_child_telemetry, Authority, Grant, PathKind, Role,
-    Rpc, RpcReply, Status, TimeAsk, Wire, SCHEMA_V2,
+    apply_authority, apply_inbound_policy, merge_child_telemetry, Authority, PathKind, Role, Rpc,
+    RpcReply, Status, TimeAsk, Wire, SCHEMA_V2,
 };
 use hearth::screen_time;
 use hearth::store::{self, Household};
@@ -95,24 +95,19 @@ async fn main() -> anyhow::Result<()> {
                 .await
                 .ok()
                 .and_then(Result::ok);
+            let idle = tokio::task::spawn_blocking(hypr::is_idle)
+                .await
+                .ok()
+                .unwrap_or(false);
 
             let mut g = tick_app.lock().await;
             let app = &mut *g;
             screen_time::rollover_if_needed(&mut app.last_day, &mut app.household);
-            screen_time::tick(&mut app.household);
+            screen_time::tick(&mut app.household, idle, focus);
             app.household.self_device.update_available = update_available;
             let should_lock = app.household.self_device.locked;
-            if let Some(focus) = focus {
-                if !app.household.self_device.locked {
-                    app.household.self_device.app_class = focus.class;
-                    app.household.self_device.app_title = focus.title;
-                }
-            }
-            let snapshot = app.household.clone();
+            persist(&app.household);
             drop(g);
-            if let Ok(p) = store::household_path() {
-                let _ = store::save(&p, &snapshot);
-            }
             if should_lock {
                 let _ = std::process::Command::new("loginctl")
                     .args(["lock-session"])
@@ -184,7 +179,7 @@ fn parse_eid(s: &str) -> Option<EndpointId> {
     EndpointId::from_str(s).ok()
 }
 
-async fn persist(household: &Household) {
+fn persist(household: &Household) {
     if let Ok(p) = store::household_path() {
         let _ = store::save(&p, household);
     }
@@ -213,15 +208,6 @@ async fn flush_outbox(app: &Arc<Mutex<App>>, peer: &str) {
 }
 
 async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
-    if matches!(rpc, Rpc::UpdatePush { .. }) {
-        let g = app.lock().await;
-        return RpcReply {
-            ok: false,
-            error: Some("not implemented".into()),
-            status: Some(snapshot(&g)),
-        };
-    }
-
     let mut outgoing: Option<(EndpointId, Wire)> = None;
     let mut pairing_gate: Option<(bool, Option<String>)> = None;
     let mut refresh_peers = false;
@@ -292,38 +278,10 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             Ok(())
         }
         Rpc::Grant { id, minutes } => {
-            if let Some(d) = g.household.peer_mut(&id) {
-                d.extra_minutes = d.extra_minutes.saturating_add(minutes);
-                if !d.parent_lock {
-                    d.locked = false;
-                }
-                let date_key = d.date_key.clone();
-                let extra = d.extra_minutes;
-                let auth = Authority::from_device(d);
-                let grant = Grant {
-                    ask_id: None,
-                    extra_minutes: extra,
-                    date_key: date_key.clone(),
-                };
-                for ask in &mut g.household.asks {
-                    if ask.from == id {
-                        ask.granted_extra = Some(extra);
-                        ask.date_key = Some(date_key.clone());
-                    }
-                }
-                let ob = g.household.outbox.entry(id.clone()).or_default();
-                ob.grants.push(grant);
-                ob.replace_authority(auth);
+            if let Some(msg) = g.household.grant_to_peer(&id, minutes) {
                 if let Some(to) = parse_eid(&id) {
                     if to != g.mesh.id() {
-                        outgoing = Some((
-                            to,
-                            Wire::Grant {
-                                ask_id: None,
-                                extra_minutes: extra,
-                                date_key,
-                            },
-                        ));
+                        outgoing = Some((to, msg));
                     }
                 }
             }
@@ -377,7 +335,13 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
             }
             Ok(())
         }
-        Rpc::UpdatePush { .. } => Ok(()),
+        Rpc::UpdatePush { .. } => {
+            return RpcReply {
+                ok: false,
+                error: Some("not implemented".into()),
+                status: Some(snapshot(&g)),
+            };
+        }
         Rpc::Ask { minutes } => {
             let from = g.household.self_device.id.clone();
             let from_name = g.household.self_device.name.clone();
@@ -452,16 +416,14 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                     .saturating_add(1)
                     .max(chrono::Utc::now().timestamp_millis() as u64);
                 let auth = Authority::from_device(d);
-                let revision = d.schedule_revision;
-                let schedule = d.schedule.clone();
                 g.household
                     .outbox
                     .entry(id.clone())
                     .or_default()
-                    .replace_authority(auth);
+                    .replace_authority(auth.clone());
                 if let Some(to) = parse_eid(&id) {
                     if to != g.mesh.id() {
-                        outgoing = Some((to, Wire::Policy { revision, schedule }));
+                        outgoing = Some((to, auth.into()));
                     }
                 }
             }
@@ -469,7 +431,7 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         }
     };
 
-    let household = g.household.clone();
+    persist(&g.household);
     let mesh = g.mesh.clone();
     let peers = if refresh_peers {
         Some(peer_ids(&g.household))
@@ -477,7 +439,6 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         None
     };
     drop(g);
-    persist(&household).await;
 
     if let Some((live, code)) = pairing_gate {
         let _ = mesh.set_pairing(live, code).await;
@@ -516,28 +477,24 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
     match ev {
         MeshEvent::PathChanged { from, path } => {
             let id = from.to_string();
-            let household = {
+            {
                 let mut g = app.lock().await;
                 if let Some(d) = g.household.peer_mut(&id) {
                     d.set_path(path);
                     d.online = !matches!(path, PathKind::Offline);
                 }
-                g.household.clone()
-            };
-            persist(&household).await;
+                persist(&g.household);
+            }
             flush_outbox(app, &id).await;
         }
         MeshEvent::PeerDown { from } => {
             let id = from.to_string();
-            let household = {
-                let mut g = app.lock().await;
-                if let Some(d) = g.household.peer_mut(&id) {
-                    d.online = false;
-                    d.set_path(PathKind::Offline);
-                }
-                g.household.clone()
-            };
-            persist(&household).await;
+            let mut g = app.lock().await;
+            if let Some(d) = g.household.peer_mut(&id) {
+                d.online = false;
+                d.set_path(PathKind::Offline);
+            }
+            persist(&g.household);
         }
         MeshEvent::IncomingUnknown { from, msg } => {
             if let Wire::PairAck { code, device } = msg {
@@ -556,13 +513,16 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
             let flush = {
                 let mut g = app.lock().await;
                 let local_is_parent = matches!(g.household.role, Role::Parent);
-                match msg {
+                let flush = match msg {
                     Wire::Hello { telem } | Wire::Heartbeat { telem } => {
                         if local_is_parent {
                             let household = &mut g.household;
                             if let Some(peer) = household.peers.get_mut(&id) {
                                 let outbox = household.outbox.get_mut(&id);
                                 merge_child_telemetry(peer, &mut household.asks, outbox, &telem);
+                            }
+                            if let Some(peer) = household.peers.get_mut(&id) {
+                                peer.set_path(path);
                             }
                         } else if let Some(peer) = g.household.peers.get_mut(&id) {
                             peer.online = true;
@@ -596,17 +556,12 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                                     r#override,
                                 },
                             );
-                            if g.household.self_device.parent_lock {
-                                g.household.self_device.locked = true;
-                            }
                         }
                         false
                     }
                     Wire::Policy { revision, schedule } => {
-                        if !local_is_parent && revision > g.household.self_device.schedule_revision
-                        {
-                            g.household.self_device.schedule_revision = revision;
-                            g.household.self_device.schedule = schedule;
+                        if !local_is_parent {
+                            apply_inbound_policy(&mut g.household.self_device, revision, schedule);
                         }
                         false
                     }
@@ -616,18 +571,12 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         date_key,
                     } => {
                         if !local_is_parent {
-                            let applied = apply_extra_for_date(
-                                &mut g.household.self_device,
-                                &date_key,
+                            if let Some(ask_id) = g.household.apply_inbound_grant(
+                                &id,
+                                ask_id,
                                 extra_minutes,
-                            );
-                            if applied && !g.household.self_device.parent_lock {
-                                g.household.self_device.locked = false;
-                            }
-                            if let Some(ask_id) = ask_id.clone() {
-                                if let Some(ob) = g.household.outbox.get_mut(&id) {
-                                    ob.asks.retain(|a| a.id != ask_id);
-                                }
+                                &date_key,
+                            ) {
                                 follow_up.push((from, Wire::GrantAck { ask_id }));
                             }
                         }
@@ -649,10 +598,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     }
                     Wire::Lock { locked, .. } => {
                         if !local_is_parent {
-                            g.household.self_device.parent_lock = locked;
-                            if locked {
-                                g.household.self_device.locked = true;
-                            }
+                            g.household.apply_inbound_lock(locked);
                         }
                         false
                     }
@@ -746,10 +692,10 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                     | Wire::PairOffer { .. }
                     | Wire::PairAck { .. }
                     | Wire::PairConfirm { .. } => false,
-                }
+                };
+                persist(&g.household);
+                flush
             };
-            let household = app.lock().await.household.clone();
-            persist(&household).await;
             if flush {
                 flush_outbox(app, &id).await;
             }
