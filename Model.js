@@ -36,7 +36,42 @@ function lockReasonLabel(device) {
 
 function unreadCount(status) {
   if (!status) return 0
-  return status.unread || 0
+  if (status.unread) return status.unread
+  var n = 0
+  var devices = status.devices || []
+  for (var i = 0; i < devices.length; i++) n += threadUnread(devices[i])
+  return n
+}
+
+function threadUnread(device) {
+  var msgs = (device && device.messages) || []
+  var n = 0
+  for (var i = 0; i < msgs.length; i++) {
+    if (msgs[i] && msgs[i].read === false) n++
+  }
+  return n
+}
+
+function threadTail(device, n) {
+  var msgs = (device && device.messages) || []
+  n = n || 5
+  if (msgs.length <= n) return msgs
+  return msgs.slice(msgs.length - n)
+}
+
+function latestUnreadBody(status, selfId) {
+  if (!status) return ""
+  var latest = ""
+  var devices = status.devices || []
+  for (var i = 0; i < devices.length; i++) {
+    var msgs = devices[i].messages || []
+    for (var j = 0; j < msgs.length; j++) {
+      var m = msgs[j]
+      if (!m) continue
+      if (m.read === false && m.from && m.from !== selfId) latest = m.body || ""
+    }
+  }
+  return latest
 }
 
 var WEEKDAYS = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
@@ -234,8 +269,10 @@ function guestLabel(pairing) {
 }
 
 function hasAlert(status) {
-  if (!status || !status.devices) return false
+  if (!status) return false
+  if (unreadCount(status) > 0) return true
   if (status.asks && status.asks.length) return true
+  if (!status.devices) return false
   for (var i = 0; i < status.devices.length; i++) {
     var d = status.devices[i]
     if (d.role === "child" && (d.locked || d.update_available)) return true

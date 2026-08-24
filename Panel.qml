@@ -48,6 +48,14 @@ Panel {
   readonly property bool pairingGuest: !!(hearth.status.pairing) && !isParent && self.paired !== true
   readonly property bool pairingJoin: root.screen === "pair-join" && !pairingGuest
   readonly property bool meshReady: hearth.status.mesh_ready === true
+  readonly property var parentPeer: {
+    var devices = hearth.status.devices || []
+    var selfId = self.id || ""
+    for (var i = 0; i < devices.length; i++) {
+      if (devices[i].role === "parent" && devices[i].id !== selfId) return devices[i]
+    }
+    return null
+  }
   readonly property string heroMeta: {
     if (!hearth.installed) return "hearthd is not running"
     if (isParent) return Model.heroPhrase(phraseIndex)
@@ -293,6 +301,7 @@ Panel {
             delegate: Item {
               width: column.width
               implicitHeight: kidCol.implicitHeight + Style.space(8)
+              property var kid: modelData
               Column {
                 id: kidCol
                 width: parent.width
@@ -300,7 +309,7 @@ Panel {
                 RowLayout {
                   width: parent.width
                   Text {
-                    text: modelData.name
+                    text: kid.name + (Model.threadUnread(kid) ? (" · " + Model.threadUnread(kid)) : "")
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -344,7 +353,37 @@ Panel {
                   }
                   Button {
                     text: "Schedule"
-                    onClicked: root.openSchedule(modelData)
+                    onClicked: root.openSchedule(kid)
+                  }
+                }
+                Repeater {
+                  model: Model.threadTail(kid, 4)
+                  Text {
+                    width: kidCol.width
+                    wrapMode: Text.WordWrap
+                    text: modelData.body || ""
+                    color: modelData.from === root.self.id ? root.dim : root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
+                }
+                Row {
+                  width: parent.width
+                  spacing: Style.space(8)
+                  TextField {
+                    id: kidMsg
+                    width: Math.max(Style.space(80), parent.width - Style.space(80))
+                    placeholderText: "Message"
+                    onActiveFocusChanged: if (activeFocus) hearth.messageRead(kid.id)
+                  }
+                  Button {
+                    text: "Send"
+                    onClicked: {
+                      var t = kidMsg.text
+                      if (!t || !String(t).trim()) return
+                      hearth.message(kid.id, t)
+                      kidMsg.text = ""
+                    }
                   }
                 }
                 Text {
@@ -441,6 +480,51 @@ Panel {
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
+            }
+            Column {
+              visible: !!self.paired
+              width: parent.width
+              spacing: Style.space(8)
+              Text {
+                text: "Messages"
+                color: root.foreground
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.body
+              }
+              Repeater {
+                model: Model.threadTail(root.parentPeer, 8)
+                Text {
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: modelData.body || ""
+                  color: modelData.from === root.self.id ? root.dim : root.foreground
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.bodySmall
+                }
+              }
+              Row {
+                width: parent.width
+                spacing: Style.space(8)
+                TextField {
+                  id: childMsg
+                  width: Math.max(Style.space(80), parent.width - Style.space(80))
+                  placeholderText: "Message"
+                  onActiveFocusChanged: {
+                    if (activeFocus && root.parentPeer && root.parentPeer.id)
+                      hearth.messageRead(root.parentPeer.id)
+                  }
+                }
+                Button {
+                  text: "Send"
+                  onClicked: {
+                    var t = childMsg.text
+                    if (!t || !String(t).trim()) return
+                    if (!root.parentPeer || !root.parentPeer.id) return
+                    hearth.message(root.parentPeer.id, t)
+                    childMsg.text = ""
+                  }
+                }
+              }
             }
             Button {
               visible: !self.paired && !root.pairingGuest

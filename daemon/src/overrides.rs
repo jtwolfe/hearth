@@ -231,6 +231,8 @@ mod tests {
             date_key: String::new(),
             tz: String::new(),
             lock_reason: Some(lock::REASON_PARENT.into()),
+            update_error: None,
+            messages: Vec::new(),
         }
     }
 

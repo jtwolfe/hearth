@@ -52,6 +52,10 @@ enum Commands {
         #[command(subcommand)]
         action: OverrideCmd,
     },
+    Message {
+        #[command(subcommand)]
+        action: MessageCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -104,6 +108,18 @@ enum PolicyCmd {
         /// `--json '{...}'` is remapped to this (global `--json` stays output).
         #[arg(long, value_name = "SCHEDULE")]
         schedule: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+enum MessageCmd {
+    Send {
+        id: String,
+        #[arg(long)]
+        text: String,
+    },
+    Read {
+        id: String,
     },
 }
 
@@ -200,6 +216,10 @@ async fn main() -> anyhow::Result<()> {
                 ttl_secs: Some(ttl),
             },
             OverrideCmd::Redeem { code } => Rpc::OverrideRedeem { code },
+        },
+        Commands::Message { action } => match action {
+            MessageCmd::Send { id, text } => Rpc::MessageSend { id, body: text },
+            MessageCmd::Read { id } => Rpc::MessageRead { id },
         },
     };
 

@@ -104,6 +104,8 @@ QtObject {
     copyProcess.command = ["wl-copy", "--sensitive", "--", text]
     copyProcess.running = true
   }
+  function message(id, text) { run(["message", "send", id, "--text", String(text)]) }
+  function messageRead(id) { run(["message", "read", id]) }
 
   property Timer poll: Timer {
     interval: root.selfLocked || root.hintLocked ? 500 : 2000

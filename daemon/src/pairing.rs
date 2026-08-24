@@ -464,6 +464,7 @@ mod tests {
             tz: String::new(),
             lock_reason: None,
             update_error: None,
+            messages: Vec::new(),
         }
     }
 
