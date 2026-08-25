@@ -5,6 +5,7 @@ import "Model.js" as Model
 QtObject {
   id: root
 
+  property var settings: ({})
   property var status: ({
     ok: false,
     role: "parent",
@@ -24,6 +25,20 @@ QtObject {
   property int hintGen: 0
   readonly property bool alert: Model.hasAlert(status)
   readonly property bool selfLocked: !!(status.self && status.self.locked === true)
+  readonly property int refreshIntervalSec: intSetting("refreshIntervalSec", 2, 1, 60)
+
+  function setting(name, fallback) {
+    var value = settings ? settings[name] : undefined
+    return value === undefined || value === null ? fallback : value
+  }
+
+  function intSetting(name, fallback, min, max) {
+    var n = parseInt(String(setting(name, fallback)), 10)
+    if (!isFinite(n)) n = fallback
+    if (n < min) n = min
+    if (n > max) n = max
+    return n
+  }
 
   function refresh() {
     if (root.busy) return
@@ -73,45 +88,56 @@ QtObject {
     return root.busy || inflightPollEpoch === statusEpoch
   }
 
-  function run(args) {
+  // Secrets (words, tickets, override codes, message bodies) go on stdin, never argv.
+  function runRpc(obj) {
     root.statusEpoch += 1
-    actionProcess.command = ["hearth", "--json"].concat(args)
+    actionProcess.payload = JSON.stringify(obj) + "\n"
+    actionProcess.command = ["hearth", "--json", "rpc"]
     root.busy = true
     actionProcess.running = true
   }
 
-  function pairCreate() { run(["pair", "create"]) }
-  function pairJoin(code) { run(["pair", "join", code]) }
+  function pairCreate() { runRpc({ method: "pair_create" }) }
+  function pairJoin(code) { runRpc({ method: "pair_join", code: String(code) }) }
   function pairJoinWords(words, code) {
-    run(["pair", "join", "--words", String(words), "--code", String(code)])
+    runRpc({ method: "pair_join", code: String(code), words: String(words) })
   }
-  function pairConfirm() { run(["pair", "confirm"]) }
-  function pairCancel() { run(["pair", "cancel"]) }
+  function pairConfirm() { runRpc({ method: "pair_confirm" }) }
+  function pairCancel() { runRpc({ method: "pair_cancel" }) }
   function grant(id, minutes, askId) {
-    var args = ["grant", id, "--minutes", String(minutes)]
-    if (askId) args.push("--ask-id", String(askId))
-    run(args)
+    var obj = { method: "grant", id: id, minutes: minutes }
+    if (askId) obj.ask_id = String(askId)
+    runRpc(obj)
   }
-  function deny(askId) { run(["deny", askId]) }
-  function lockDevice(id) { run(["lock", id]) }
-  function unlockDevice(id) { run(["unlock", id]) }
-  function pushUpdate(id) { run(["update", "push", id]) }
-  function askMore(minutes) { run(["ask", "--minutes", String(minutes)]) }
-  function setLimit(id, minutes) { run(["policy", "set", id, "--limit", String(minutes)]) }
-  function setBedtime(id, bedtime) { run(["policy", "set", id, "--bedtime", bedtime]) }
-  function setSchedule(id, json) { run(["policy", "set", id, "--json", json]) }
-  function overrideGenerate(id) { run(["override", "generate", id]) }
-  function overrideRedeem(code) { run(["override", "redeem", code]) }
+  function deny(askId) { runRpc({ method: "deny", ask_id: String(askId) }) }
+  function lockDevice(id) { runRpc({ method: "lock", id: id }) }
+  function unlockDevice(id) { runRpc({ method: "unlock", id: id }) }
+  function pushUpdate(id) { runRpc({ method: "update_push", id: id }) }
+  function askMore(minutes) { runRpc({ method: "ask", minutes: minutes }) }
+  function setLimit(id, minutes) { runRpc({ method: "policy_set", id: id, limit: minutes }) }
+  function setBedtime(id, bedtime) { runRpc({ method: "policy_set", id: id, bedtime: bedtime }) }
+  function setSchedule(id, json) {
+    var schedule
+    try {
+      schedule = JSON.parse(json)
+    } catch (e) {
+      root.lastError = "invalid schedule"
+      return
+    }
+    runRpc({ method: "policy_set", id: id, schedule: schedule })
+  }
+  function overrideGenerate(id) { runRpc({ method: "override_generate", id: id }) }
+  function overrideRedeem(code) { runRpc({ method: "override_redeem", code: String(code) }) }
   function copyText(text) {
     if (!text) return
     copyProcess.command = ["wl-copy", "--sensitive", "--", text]
     copyProcess.running = true
   }
-  function message(id, text) { run(["message", "send", id, "--text", String(text)]) }
-  function messageRead(id) { run(["message", "read", id]) }
+  function message(id, text) { runRpc({ method: "message_send", id: id, body: String(text) }) }
+  function messageRead(id) { runRpc({ method: "message_read", id: id }) }
 
   property Timer poll: Timer {
-    interval: root.selfLocked || root.hintLocked ? 500 : 2000
+    interval: root.selfLocked || root.hintLocked ? 500 : (root.refreshIntervalSec * 1000)
     running: true
     repeat: true
     onTriggered: root.refresh()
@@ -159,6 +185,8 @@ QtObject {
   property Process copyProcess: Process {}
 
   property Process actionProcess: Process {
+    property string payload: ""
+    stdinEnabled: true
     stdout: StdioCollector {
       onStreamFinished: {
         if (!root.applyActionStdout(text)) root.refresh()
@@ -168,6 +196,12 @@ QtObject {
       onStreamFinished: {
         root.busy = false
         if (text && text.length) root.lastError = text.trim()
+      }
+    }
+    onStarted: {
+      if (payload) {
+        write(payload)
+        payload = ""
       }
     }
     onExited: function() {

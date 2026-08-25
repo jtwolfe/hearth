@@ -12,7 +12,7 @@
 #   ./install.sh --from-source   # cargo build + plugin files from this checkout
 #   ./install.sh --uninstall     # remove plugin, user unit, and bins (keeps household state)
 #
-# Repo is private: uses `gh` (GitHub CLI) for release download. The bar plugin
+# Public GitHub Releases: curl first, `gh` only as a fallback. The bar plugin
 # is copied from this checkout (Omarchy never runs install hooks).
 set -euo pipefail
 
@@ -86,22 +86,68 @@ arch_triple() {
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+PLUGIN_FILES=(
+  manifest.json
+  HearthBar.qml
+  Panel.qml
+  HearthIcon.qml
+  Model.js
+  Service.qml
+  LockOverlay.qml
+)
+
+release_asset_url() {
+  local triple="$1"
+  python3 - "$REPO" "$VERSION" "$triple" <<'PY'
+import json, sys, urllib.request
+repo, version, triple = sys.argv[1], sys.argv[2], sys.argv[3]
+if version == "latest":
+    api = f"https://api.github.com/repos/{repo}/releases/latest"
+else:
+    tag = version if version.startswith("v") else f"v{version}"
+    api = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
+req = urllib.request.Request(
+    api,
+    headers={
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "hearth-install",
+    },
+)
+with urllib.request.urlopen(req, timeout=30) as resp:
+    data = json.load(resp)
+suffix = f"-{triple}.tar.gz"
+for asset in data.get("assets") or []:
+    name = asset.get("name") or ""
+    url = asset.get("browser_download_url") or ""
+    if name.startswith("hearth-") and name.endswith(suffix) and url:
+        print(url)
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
 install_bins_from_release() {
-  need gh
-  local triple asset tmp
+  local triple asset tmp url
   triple="$(arch_triple)"
   tmp="$(mktemp -d)"
   trap 'rm -rf "$tmp"' RETURN
 
   echo "→ downloading $REPO $VERSION ($triple)"
-  if [[ "$VERSION" == "latest" ]]; then
-    gh release download --repo "$REPO" --pattern "hearth-*-${triple}.tar.gz" --dir "$tmp"
+  if url="$(release_asset_url "$triple" 2>/dev/null)" && [[ -n "$url" ]]; then
+    need curl
+    curl -fsSL -o "$tmp/hearth.tar.gz" "$url"
+    asset="$tmp/hearth.tar.gz"
   else
-    gh release download "$VERSION" --repo "$REPO" --pattern "hearth-*-${triple}.tar.gz" --dir "$tmp"
+    echo "note: GitHub API download failed, trying gh"
+    need gh
+    if [[ "$VERSION" == "latest" ]]; then
+      gh release download --repo "$REPO" --pattern "hearth-*-${triple}.tar.gz" --dir "$tmp"
+    else
+      gh release download "$VERSION" --repo "$REPO" --pattern "hearth-*-${triple}.tar.gz" --dir "$tmp"
+    fi
+    asset="$(find "$tmp" -name 'hearth-*.tar.gz' | head -n1)"
   fi
-
-  asset="$(find "$tmp" -name 'hearth-*.tar.gz' | head -n1)"
-  if [[ -z "$asset" ]]; then
+  if [[ -z "${asset:-}" || ! -f "$asset" ]]; then
     echo "no release tarball for $triple. Tag a release or pass --from-source." >&2
     exit 1
   fi
@@ -175,13 +221,18 @@ install_plugin() {
   tmp="$(mktemp -d)"
   stage="$tmp/$PLUGIN_ID"
   mkdir -p "$stage"
-  for f in manifest.json Panel.qml HearthIcon.qml Model.js Service.qml LockOverlay.qml; do
+  for f in "${PLUGIN_FILES[@]}"; do
     if [[ ! -f "$HERE/$f" ]]; then
       rm -rf "$tmp"
       echo "missing plugin file: $HERE/$f" >&2
       exit 1
     fi
     install -m 0644 "$HERE/$f" "$stage/"
+  done
+  for extra in LICENSE preview.png; do
+    if [[ -f "$HERE/$extra" ]]; then
+      install -m 0644 "$HERE/$extra" "$stage/"
+    fi
   done
   mkdir -p "$(dirname "$dest")"
   rm -rf "$dest"

@@ -764,6 +764,11 @@ pub enum Rpc {
     PairCreate,
     PairJoin {
         code: String,
+        /// Optional 24-word encoding; when set, `code` is the session code.
+        /// Kept off argv by `hearth rpc` stdin. CLI `--words` is still expanded
+        /// before the socket call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        words: Option<String>,
     },
     PairConfirm {
         #[serde(default)]
@@ -1699,5 +1704,61 @@ mod tests {
             }
             other => panic!("expected Message, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn panel_rpc_json_matches_stdin_shapes() {
+        let status: Rpc = serde_json::from_str(r#"{"method":"status"}"#).unwrap();
+        assert!(matches!(status, Rpc::Status));
+
+        let join: Rpc = serde_json::from_str(
+            r#"{"method":"pair_join","code":"K7M-P2Q","words":"abandon ability able about above absent absorb abstract absurd abuse access accident"}"#,
+        )
+        .unwrap();
+        match join {
+            Rpc::PairJoin { code, words } => {
+                assert_eq!(code, "K7M-P2Q");
+                assert!(words.as_ref().is_some_and(|w| w.contains("abandon")));
+            }
+            other => panic!("expected PairJoin, got {other:?}"),
+        }
+
+        let ticket: Rpc = serde_json::from_str(
+            r#"{"method":"pair_join","code":"hearth1:abcdeff012:k7mp2q"}"#,
+        )
+        .unwrap();
+        match ticket {
+            Rpc::PairJoin { code, words } => {
+                assert!(code.starts_with("hearth1:"));
+                assert!(words.is_none());
+            }
+            other => panic!("expected PairJoin, got {other:?}"),
+        }
+
+        let msg: Rpc = serde_json::from_str(
+            r#"{"method":"message_send","id":"child","body":"dinner in 10"}"#,
+        )
+        .unwrap();
+        match msg {
+            Rpc::MessageSend { id, body } => {
+                assert_eq!(id, "child");
+                assert_eq!(body, "dinner in 10");
+            }
+            other => panic!("expected MessageSend, got {other:?}"),
+        }
+
+        let redeem: Rpc = serde_json::from_str(
+            r#"{"method":"override_redeem","code":"SECRET"}"#,
+        )
+        .unwrap();
+        match redeem {
+            Rpc::OverrideRedeem { code } => assert_eq!(code, "SECRET"),
+            other => panic!("expected OverrideRedeem, got {other:?}"),
+        }
+
+        let schedule: Result<Rpc, _> = serde_json::from_str(
+            r#"{"method":"policy_set","id":"child","schedule":{"weekdays":{}}}"#,
+        );
+        assert!(schedule.is_ok(), "{schedule:?}");
     }
 }

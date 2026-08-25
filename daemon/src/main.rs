@@ -206,8 +206,10 @@ async fn main() -> anyhow::Result<()> {
                 tokio::spawn(async move {
                     let rpc = match ipc::read_rpc(&mut stream).await {
                         Ok(r) => r,
-                        Err(e) => {
-                            warn!("rpc: {e}");
+                        Err(_) => {
+                            // Do not log the payload: join words, tickets, and
+                            // message bodies share this socket.
+                            warn!("rpc parse failed");
                             return;
                         }
                     };
@@ -301,10 +303,32 @@ async fn flush_outbox(app: &Arc<Mutex<App>>, peer: &str) {
     }
 }
 
+fn join_raw(code: String, words: Option<String>) -> anyhow::Result<String> {
+    if let Some(w) = words
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        pairing::ticket_from_words(w, &code)
+    } else {
+        Ok(code)
+    }
+}
+
 async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
     match rpc {
         Rpc::PairCreate => handle_pair_create(app).await,
-        Rpc::PairJoin { code } => handle_pair_join(app, code).await,
+        Rpc::PairJoin { code, words } => match join_raw(code, words) {
+            Ok(raw) => handle_pair_join(app, raw).await,
+            Err(e) => {
+                let g = app.lock().await;
+                RpcReply {
+                    ok: false,
+                    error: Some(e.to_string()),
+                    status: Some(snapshot(&g)),
+                }
+            }
+        },
         Rpc::PairConfirm { name } => handle_pair_confirm(app, name).await,
         Rpc::PairCancel => handle_pair_cancel(app).await,
         Rpc::UpdatePush { id } => handle_update_push(app, id).await,

@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "hearth"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "anyhow",
  "bip39",

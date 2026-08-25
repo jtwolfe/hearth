@@ -38,7 +38,7 @@ Hearth is a household *norm*, not MDM. `hearthd` is a **user** systemd unit with
 
 Omarchy plugins are **git clones of QML + `manifest.json`**. The plugin manager never runs install hooks and never asks for sudo. So Hearth is two pieces, same as Tailscale:
 
-- **`wolfe.hearth` plugin** — bar icon + dropdown. Files live at the repo root (`manifest.json`, `Panel.qml`, …).
+- **`wolfe.hearth` plugin** — bar icon + dropdown. Files live at the repo root (`manifest.json`, `HearthBar.qml`, `Panel.qml`, …).
 - **`hearth` / `hearthd` binaries** — shipped as GitHub Release assets (not cargo on the machine). Installed by `./install.sh`.
 
 Plugin id is `wolfe.hearth` (`omarchy.*` is reserved for first-party). A PR upstream would rename it to `omarchy.hearth`.
@@ -47,11 +47,11 @@ Plugin id is `wolfe.hearth` (`omarchy.*` is reserved for first-party). A PR upst
 
 ## Install (one script)
 
-Needs [Omarchy](https://omarchy.org) and [GitHub CLI](https://cli.github.com/) logged in as someone who can read the private `jtwolfe/hearth` repo (`gh auth status`).
+Needs [Omarchy](https://omarchy.org). The repo is public; `curl` fetches the release tarball. [GitHub CLI](https://cli.github.com/) is only a fallback.
 
 ```bash
 # once per system
-gh repo clone jtwolfe/hearth ~/src/hearth
+git clone https://github.com/jtwolfe/hearth.git ~/src/hearth
 cd ~/src/hearth
 
 # parent
@@ -70,7 +70,20 @@ That will:
 3. Enable `hearthd.service` as a **user** unit (`systemctl --user enable --now hearthd.service` — not a system unit; `WantedBy=default.target`)
 4. Copy this checkout's QML + `manifest.json` into `~/.config/omarchy/plugins/wolfe.hearth/` and pin the house icon on the right of the bar
 
+`omarchy plugin add https://github.com/jtwolfe/hearth.git --enable` only clones the bar files. It does **not** install `hearthd`. Prefer `./install.sh` so the daemon, user unit, and widget land together. If you already used `plugin add`, still run `./install.sh` (or `./install.sh --skip-plugin` after the widget is in place).
+
+Do not `cargo build` inside `~/.config/omarchy/plugins/wolfe.hearth/` — Omarchy hot-reloads that folder on every file change.
+
 The user unit puts `/usr/share/omarchy/bin` on `PATH` so `omarchy-update-available`, `omarchy-update`, `omarchy-shell`, and `omarchy-notification-send` resolve. `install.sh` does **not** change UFW.
+
+Configure / remove the widget with the usual Omarchy commands:
+
+```bash
+omarchy bar move wolfe.hearth --section right
+omarchy plugin remove wolfe.hearth
+```
+
+`./install.sh --uninstall` also removes the user unit and binaries.
 
 Check it:
 
@@ -132,6 +145,7 @@ The parent **Update** button (`hearth update push <id>`) sends `Wire::UpdatePush
 
 ```bash
 hearth status --json          # full snapshot for the bar
+hearth --json rpc             # one JSON object on stdin (bar actions; secrets stay off argv)
 hearth pair create            # parent: prints code + ticket + ASCII QR
 hearth pair join K7M-P2Q      # child: join with code (LAN) or hearth1:… ticket
 hearth pair confirm           # mutual Trust this system
@@ -145,12 +159,19 @@ hearth policy set <id> --limit 120 --bedtime 20:30
 
 ## Layout
 
+Quattro bar-widget shape: the manifest loads `HearthBar.qml` (a `qs.Ui.BarWidget`); that file loads `Panel.qml`. One kind (`bar-widget`). Nested `Service.qml` and `LockOverlay.qml` are not extra plugin kinds.
+
+The entry file is not named `BarWidget.qml` because a third-party plugin directory is an implicit QML import, and that filename collides with `qs.Ui.BarWidget` (`File name case mismatch`).
+
 ```
 manifest.json              Omarchy plugin contract (must stay at repo root)
-Panel.qml                  Bar icon + dropdown
+HearthBar.qml              Bar slot, icon, IPC, lock overlay host
+Panel.qml                  Dropdown (pairing, schedule, messages)
 HearthIcon.qml             House mark with ember badge
+LockOverlay.qml            Per-monitor parental lock surface
 Model.js                   Status parsing helpers
-Service.qml                Polls `hearth status --json`
+Service.qml                Polls `hearth status --json`; actions via `hearth rpc` on stdin
+preview.png                Optional marketplace card
 install.sh                 Downloads release bins + copies plugin + enables systemd user unit
 daemon/                    Rust sources for hearthd + hearth
 systemd/hearthd.service    Template (install.sh rewrites ExecStart)
@@ -173,12 +194,12 @@ Each tarball contains `hearth`, `hearthd`, and `hearthd.service`.
 stage=$(mktemp -d)
 install -m 0755 daemon/target/release/hearth daemon/target/release/hearthd "$stage/"
 install -m 0644 systemd/hearthd.service "$stage/"
-ver=0.2.0
+ver=0.2.4
 tar -C "$stage" -czf hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz hearth hearthd hearthd.service
 gh release create v${ver} ./hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Pin a release with `./install.sh --version v0.2.3`.
+Pin a release with `./install.sh --version v0.2.4`.
 
 Upgrade: `git pull && ./install.sh` (restarts the user unit, recopies QML). Schema 2 daemons keep a one-time `household.json.bak-v1` before the first schema-2 save; a rolled-back v1 daemon does not understand schema 2, so keep that backup if you might downgrade.
 
@@ -200,24 +221,47 @@ Omarchy may leave plugin backups at `~/.config/omarchy/plugins/.wolfe.hearth.bak
 
 ## Incorporating into Omarchy
 
-Same contract as `omarchy.tailscale`:
+Same contract as the [Quattro bar-widget tutorial](https://omarchyplugins.com/develop.html) / `omarchy.clock`:
 
-- `kinds: ["bar-widget"]`
-- `entryPoints.barWidget: "Panel.qml"`
+- `kinds: ["bar-widget"]` only
+- `entryPoints.barWidget: "HearthBar.qml"` (a `BarWidget` that loads `Panel.qml` internally)
 - `BarIconButton` + `KeyboardPanel` + `IpcHandler` target `wolfe.hearth`
-- `Process { command: ["hearth", "status", "--json"] }`
+- `hostWidget` / `switchPanel` / `closeForPopoutSwitch` forwarded from the slot widget
+- `Process { command: ["hearth", "status", "--json"] }` for polls; writes go through `hearth --json rpc` on stdin
 - no install hook, no sudo, no reserved `omarchy.*` id
 
 A first-party port would move the QML into `shell/plugins/`, rename the id to `omarchy.hearth`, and package `hearthd` like other Omarchy user services.
 
-## Privacy
+## Privacy and security
 
-- No cloud account
-- No screenshots
-- No keylogging
-- Presence is window class + title only
-- Endpoint tickets and household state stay on the machines
-- n0 relays (optional path) only see encrypted QUIC traffic; they are not a household database
+Hearth is local household software. It does not open a cloud account, take screenshots, or keylog.
+
+**What is stored (mode `0600`, under `~/.local/share/hearth/`)**
+
+- `endpoint.key` — this system's Iroh identity
+- `household.json` — pairing, schedules, override hashes, last-50 message threads, window class/title presence
+- Pairing QR matrices and the 24-word list are **not** written to disk; they are derived for `hearth status` only
+
+**What crosses the mesh (Iroh QUIC, hole-punch or n0 relay)**
+
+- Device id, hostname, username label (`user@host`), online/home/school
+- Focused window **class and title** (never pixels)
+- Minutes used, lock/schedule/override hashes, short messages (≤280 characters)
+
+n0 relays, when used, only see encrypted QUIC. They are not a household database.
+
+**What stays off logs and process lists**
+
+- The bar sends pairing words, tickets, override codes, and message bodies to `hearth --json rpc` on **stdin**, not argv
+- `hearthd` logs endpoint ids, grant minutes, and override **hash prefixes** — not message text, not override plaintext, not tickets
+- `wl-copy --sensitive` is used when copying a ticket or override code
+- `hearthd.sock` is `0600` in `XDG_RUNTIME_DIR` (already user-only)
+
+**Threat model (unchanged)**
+
+Hearth is a household *norm*, not MDM. A determined person on the child system who stops `hearthd`, switches TTY, or edits `household.json` wins. Stopping the daemon **drops the lock overlay** (fail-open). CLI `hearth pair join --words '…'` still puts words on argv; use the bar join form when you care.
+
+Desktop notifications show message text on the receiving machine by design. Do not put secrets in Hearth messages.
 
 ## License
 
