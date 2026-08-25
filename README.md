@@ -179,19 +179,19 @@ Upgrade: `git pull && ./install.sh` (restarts the user unit, recopies QML). Sche
 
 ## Uninstall
 
-Not an install hook. From a shell:
+Same script, no sudo, no install hook:
 
 ```
-omarchy plugin remove wolfe.hearth --yes    # backups ~/.config/omarchy/plugins/.wolfe.hearth.bak.*
-systemctl --user disable --now hearthd.service
-rm -f ~/.config/systemd/user/hearthd.service
-rm -f ~/.local/bin/hearth ~/.local/bin/hearthd
-# optional household wipe
-rm -rf ~/.local/share/hearth
-# leftovers
-#   ~/.config/omarchy/plugins/.wolfe.hearth.bak.*
-#   ~/.local/share/hearth/household.json.bak-v1  (if you only remove bins)
+./install.sh --uninstall
 ```
+
+That removes the bar plugin, the user unit, and `hearth`/`hearthd`. Pairing and policy stay in `~/.local/share/hearth` until you delete them:
+
+```
+rm -rf ~/.local/share/hearth
+```
+
+Omarchy may leave plugin backups at `~/.config/omarchy/plugins/.wolfe.hearth.bak.*`. The source checkout is separate.
 
 ## Incorporating into Omarchy
 
