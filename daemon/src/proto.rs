@@ -1063,8 +1063,15 @@ pub fn merge_child_telemetry(
         peer.tz = tz.clone();
     }
     peer.online = true;
-    peer.locked = telem.locked;
-    peer.lock_reason = telem.lock_reason.clone();
+    if peer.parent_lock {
+        peer.locked = true;
+        if peer.lock_reason.as_deref() != Some("Locked by parent") {
+            peer.lock_reason = Some("Locked by parent".into());
+        }
+    } else {
+        peer.locked = telem.locked;
+        peer.lock_reason = telem.lock_reason.clone();
+    }
     peer.override_until = telem.override_until.clone();
     if let Some(spec) = peer.r#override.as_mut() {
         if let Some(prefix) = telem.override_hash_prefix.as_deref() {
@@ -1425,6 +1432,23 @@ mod tests {
         assert!(!d.parent_lock);
         assert!(!d.locked);
         assert_eq!(d.schedule_revision, 2);
+    }
+
+    #[test]
+    fn parent_lock_not_cleared_by_unlocked_telemetry() {
+        let mut peer = child_device();
+        peer.parent_lock = true;
+        peer.locked = true;
+        peer.lock_reason = Some("Locked by parent".into());
+        let mut telem = peer.telemetry();
+        telem.locked = false;
+        telem.lock_reason = None;
+        let mut asks = Vec::new();
+        let mut outbox = Outbox::default();
+        merge_child_telemetry(&mut peer, &mut asks, &mut outbox, &telem);
+        assert!(peer.parent_lock);
+        assert!(peer.locked);
+        assert_eq!(peer.lock_reason.as_deref(), Some("Locked by parent"));
     }
 
     #[test]
