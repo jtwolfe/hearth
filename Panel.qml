@@ -528,7 +528,7 @@ Panel {
             }
             Button {
               visible: !self.paired && !root.pairingGuest
-              text: "Join with a code"
+              text: "Join household"
               onClicked: {
                 root.armDismiss()
                 root.screen = "pair-join"
@@ -543,7 +543,7 @@ Panel {
             Text {
               width: parent.width
               wrapMode: Text.WordWrap
-              text: "Show this code on the other system. Pair at home once; Iroh remembers the endpoint."
+              text: "On the other system tap Join household, then scan the QR or paste the ticket. No ports to open."
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
@@ -556,21 +556,6 @@ Panel {
               color: root.dim
               font.family: root.fontFamily
               font.pixelSize: Style.font.bodySmall
-            }
-            Text {
-              text: (root.pairing && root.pairing.code) || "…"
-              color: root.foreground
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.heading
-            }
-            Text {
-              visible: !!(root.pairing && root.pairing.ticket)
-              width: parent.width
-              wrapMode: Text.WrapAnywhere
-              text: (root.pairing && root.pairing.ticket) || ""
-              color: root.dim
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
             }
             Rectangle {
               id: qrCanvas
@@ -597,6 +582,20 @@ Panel {
                   }
                 }
               }
+            }
+            Text {
+              visible: !!(root.pairing && root.pairing.ticket)
+              width: parent.width
+              wrapMode: Text.WrapAnywhere
+              text: (root.pairing && root.pairing.ticket) || ""
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
+            Button {
+              visible: !!(root.pairing && root.pairing.ticket)
+              text: "Copy ticket"
+              onClicked: hearth.copyText(root.pairing.ticket)
             }
             Text {
               visible: !!(root.pairing && root.pairing.guest_id)
@@ -660,15 +659,26 @@ Panel {
             visible: root.pairingJoin && !root.scheduleScreen
             width: parent.width
             spacing: Style.space(8)
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "Paste the ticket from the parent (starts with hearth1:). Scan the QR or Copy ticket there — do not type the short LAN code."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
             TextField {
               id: codeField
               width: parent.width
-              placeholderText: "K7M-P2Q or hearth1:…"
+              placeholderText: "hearth1:…"
               onTextChanged: root.joinCode = text
             }
             Button {
               text: "Join household"
-              onClicked: hearth.pairJoin(root.joinCode)
+              onClicked: {
+                root.armDismiss()
+                hearth.pairJoin(String(root.joinCode || "").trim())
+              }
             }
             Button {
               text: "Back"

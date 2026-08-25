@@ -91,10 +91,13 @@ Needs a recent Rust toolchain. Prefer the release binaries; that is the supporte
 
 ## Pairing (ticket first)
 
-1. Parent opens Hearth → **Pair a system**, or `hearth pair create`. That command prints the **six-character code**, the **ticket**, and an ASCII QR on **stdout**. The panel shows the same QR + ticket.
-2. **Ticket/QR is the real join path** — on the same LAN and off it. Scan the QR or paste the `hearth1:…` ticket on the child.
-3. Same LAN, opportunistic: the six-character code *may* work via UDP multicast (`239.18.42.1:18442`). Stock Omarchy UFW is `ufw default deny incoming`, and many APs filter multicast, so the code is a shortcut, not a requirement. `install.sh` does **not** open firewall ports. Optional, if you want the LAN code: `ufw allow 18442/udp`.
-4. Both sides confirm (**Trust this system**). Device ids stay in `~/.local/share/hearth/`.
+You do **not** open firewall ports. Iroh hole-punches and falls back to a relay.
+
+1. Parent opens Hearth → **Pair a system**, or `hearth pair create`. The panel shows a QR and a **Copy ticket** button (`hearth1:…`).
+2. Child: **Join household**, scan the QR or paste the ticket. That is the path that works on the same Wi-Fi and at school.
+3. Both sides confirm (**Trust this system**). Device ids stay in `~/.local/share/hearth/`.
+
+The six-character LAN code is a leftover shortcut over UDP multicast. Stock Omarchy UFW denies incoming, so that code usually fails. Ignore it; `install.sh` does not touch UFW.
 
 After that, reconnect is endpoint-id → hole punch. School NATs often need a relay for the first packets; traffic upgrades to direct when it can.
 
