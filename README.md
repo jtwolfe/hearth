@@ -202,7 +202,7 @@ tar -C "$stage" -czf hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz hearth hearth
 gh release create v${ver} ./hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Pin a release with `./install.sh --version v0.2.5`.
+Pin a release with `./install.sh --version v0.2.6`.
 
 Upgrade: `git pull && ./install.sh` (restarts the user unit, recopies QML). Schema 2 daemons keep a one-time `household.json.bak-v1` before the first schema-2 save; a rolled-back v1 daemon does not understand schema 2, so keep that backup if you might downgrade.
 
