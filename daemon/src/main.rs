@@ -383,6 +383,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                             outgoing = Some((to, msg));
                         }
                     }
+                    send_best_effort = true;
                     if is_self {
                         policy::evaluate(&mut g.household);
                         hint_overlay = true;
@@ -399,6 +400,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                         outgoing = Some((to, msg));
                     }
                 }
+                send_best_effort = true;
                 Ok(())
             }
             Err(e) => Err(e),
@@ -412,6 +414,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                     }
                 }
             }
+            send_best_effort = true;
             if is_self {
                 policy::evaluate(&mut g.household);
             }
@@ -427,6 +430,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                     }
                 }
             }
+            send_best_effort = true;
             if is_self {
                 policy::evaluate(&mut g.household);
             }
@@ -448,6 +452,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                         ));
                     }
                 }
+                send_best_effort = true;
                 Ok(())
             }
             Err(e) => Err(e),
@@ -467,6 +472,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                         ));
                     }
                 }
+                send_best_effort = true;
                 Ok(())
             }
             Err(e) => Err(e),
@@ -515,6 +521,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                             outgoing = Some((to, auth.into()));
                         }
                     }
+                    send_best_effort = true;
                     if is_self {
                         policy::evaluate(&mut g.household);
                         hint_overlay = true;
@@ -582,6 +589,7 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                         outgoing = Some((to, msg));
                     }
                 }
+                send_best_effort = true;
                 Ok(())
             }
             Err(e) => Err(e),
@@ -609,8 +617,12 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         let _ = mesh.set_pairing(false, None).await;
     }
 
+    // Best-effort (schedule, lock, grant, chat): queue on the mesh actor and
+    // return. Waiting on send_sync blocked the bar RPC for up to 10s whenever
+    // the child was on a relay. Outbox + the 2s heartbeat still retry.
     let send_err = match outgoing {
         None => None,
+        Some((to, msg)) if send_best_effort => mesh.send(to, msg).await.err(),
         Some((to, msg)) => mesh.send_sync(to, msg).await.err(),
     };
     if send_best_effort {
