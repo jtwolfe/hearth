@@ -197,12 +197,12 @@ Each tarball contains `hearth`, `hearthd`, and `hearthd.service`.
 stage=$(mktemp -d)
 install -m 0755 daemon/target/release/hearth daemon/target/release/hearthd "$stage/"
 install -m 0644 systemd/hearthd.service "$stage/"
-ver=0.2.4
+ver=0.2.9
 tar -C "$stage" -czf hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz hearth hearthd hearthd.service
 gh release create v${ver} ./hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Pin a release with `./install.sh --version v0.2.8`.
+Pin a release with `./install.sh --version v0.2.9`.
 
 Upgrade: `git pull && ./install.sh` (restarts the user unit, recopies QML). Schema 2 daemons keep a one-time `household.json.bak-v1` before the first schema-2 save; a rolled-back v1 daemon does not understand schema 2, so keep that backup if you might downgrade.
 
