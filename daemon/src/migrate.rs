@@ -255,6 +255,7 @@ mod tests {
             minutes: 30,
             granted_extra: None,
             date_key: None,
+            leave: false,
         });
         h.asks.push(TimeAsk {
             id: "ask-2".into(),
@@ -263,6 +264,7 @@ mod tests {
             minutes: 15,
             granted_extra: None,
             date_key: None,
+            leave: false,
         });
         h.messages.insert(
             "kid-host".into(),
@@ -315,6 +317,7 @@ mod tests {
             minutes: 30,
             granted_extra: None,
             date_key: None,
+            leave: false,
         });
         h.asks.push(TimeAsk {
             id: "ask-self".into(),
@@ -323,6 +326,7 @@ mod tests {
             minutes: 15,
             granted_extra: None,
             date_key: None,
+            leave: false,
         });
         h.messages.insert(
             old_eid.clone(),

@@ -332,7 +332,6 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         Rpc::PairConfirm { name } => handle_pair_confirm(app, name).await,
         Rpc::PairCancel => handle_pair_cancel(app).await,
         Rpc::UpdatePush { id } => handle_update_push(app, id).await,
-        Rpc::Leave => handle_leave(app).await,
         Rpc::Forget { id } => handle_forget(app, id).await,
         rpc => handle_other(app, rpc).await,
     }
@@ -355,7 +354,6 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         | Rpc::PairConfirm { .. }
         | Rpc::PairCancel
         | Rpc::UpdatePush { .. }
-        | Rpc::Leave
         | Rpc::Forget { .. } => {
             unreachable!("pairing, leave, forget, and update-push rpcs are handled separately")
         }
@@ -445,6 +443,26 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
                                 id: ask.id,
                                 minutes: ask.minutes,
                                 from_name: ask.from_name,
+                                leave: ask.leave,
+                            },
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            Err(e) => Err(e),
+        },
+        Rpc::Leave => match g.household.queue_leave_ask() {
+            Ok((parent_id, ask)) => {
+                if let Some(to) = parse_eid(&parent_id) {
+                    if to != g.mesh.id() {
+                        outgoing = Some((
+                            to,
+                            Wire::Ask {
+                                id: ask.id,
+                                minutes: 0,
+                                from_name: ask.from_name,
+                                leave: true,
                             },
                         ));
                     }
@@ -838,6 +856,7 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         id: ask_id,
                         minutes,
                         from_name,
+                        leave,
                     } => {
                         if local_is_parent {
                             let name = if from_name.is_empty() {
@@ -845,12 +864,13 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                             } else {
                                 from_name.clone()
                             };
-                            if g.household.ingest_ask(&id, ask_id, minutes, from_name) {
-                                notes.push((
-                                    "Hearth".into(),
-                                    format!("{name} asked for {minutes} more minutes"),
-                                    notify::Urgency::Normal,
-                                ));
+                            if g.household.ingest_ask(&id, ask_id, minutes, from_name, leave) {
+                                let body = if leave {
+                                    format!("{name} asked to leave this household")
+                                } else {
+                                    format!("{name} asked for {minutes} more minutes")
+                                };
+                                notes.push(("Hearth".into(), body, notify::Urgency::Normal));
                             }
                         }
                         false
@@ -1333,47 +1353,6 @@ async fn handle_pair_cancel(app: Arc<Mutex<App>>) -> RpcReply {
     }
 }
 
-async fn handle_leave(app: Arc<Mutex<App>>) -> RpcReply {
-    let (mesh, targets, blocked) = {
-        let g = app.lock().await;
-        (
-            g.mesh.clone(),
-            g.household.parent_peer_ids(),
-            matches!(g.household.role, Role::Parent),
-        )
-    };
-    if blocked {
-        let g = app.lock().await;
-        return RpcReply {
-            ok: false,
-            error: Some("parent removes a system instead".into()),
-            status: Some(snapshot(&g)),
-        };
-    }
-    for raw in targets {
-        if let Some(to) = parse_eid(&raw) {
-            if to != mesh.id() {
-                let _ = mesh.send_sync(to, Wire::Forget).await;
-            }
-        }
-    }
-    {
-        let mut g = app.lock().await;
-        g.household.leave_household();
-        policy::evaluate(&mut g.household);
-        persist(&g.household);
-        take_overlay_hint(&mut g, true);
-    }
-    let _ = mesh.set_peers(BTreeSet::new()).await;
-    info!("left household");
-    let g = app.lock().await;
-    RpcReply {
-        ok: true,
-        error: None,
-        status: Some(snapshot(&g)),
-    }
-}
-
 async fn handle_forget(app: Arc<Mutex<App>>, id: String) -> RpcReply {
     let (mesh, blocked) = {
         let g = app.lock().await;
@@ -1383,7 +1362,7 @@ async fn handle_forget(app: Arc<Mutex<App>>, id: String) -> RpcReply {
         let g = app.lock().await;
         return RpcReply {
             ok: false,
-            error: Some("child leaves the household instead".into()),
+            error: Some("child must ask; a parent allows leave".into()),
             status: Some(snapshot(&g)),
         };
     }

@@ -562,6 +562,7 @@ mod tests {
             minutes: 30,
             granted_extra: None,
             date_key: Some(h.self_device.date_key.clone()),
+            leave: false,
         });
         h.outbox
             .entry("parent".into())
@@ -574,7 +575,8 @@ mod tests {
                 minutes: 30,
                 granted_extra: None,
                 date_key: None,
-            });
+            leave: false,
+        });
         evaluate_at(&mut h, local(2026, 8, 25, 10, 0));
         assert_eq!(h.self_device.minutes_today, 0);
         assert_eq!(h.self_device.extra_minutes, 0);

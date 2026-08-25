@@ -289,7 +289,9 @@ Panel {
                 anchors.margins: Style.space(12)
                 spacing: Style.space(8)
                 Text {
-                  text: (modelData.from_name || modelData.from) + " asked for " + modelData.minutes + " more minutes"
+                  text: modelData.leave
+                    ? ((modelData.from_name || modelData.from) + " asked to leave this household")
+                    : ((modelData.from_name || modelData.from) + " asked for " + modelData.minutes + " more minutes")
                   color: root.foreground
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.bodySmall
@@ -299,6 +301,12 @@ Panel {
                 Row {
                   spacing: Style.space(8)
                   Button {
+                    visible: !!modelData.leave
+                    text: "Allow"
+                    onClicked: hearth.forget(modelData.from)
+                  }
+                  Button {
+                    visible: !modelData.leave
                     text: "Grant"
                     onClicked: hearth.grant(modelData.from, modelData.minutes, modelData.id)
                   }
@@ -590,9 +598,18 @@ Panel {
                 }
               }
             }
+            Text {
+              visible: !!self.paired && hearth.status.pending_leave === true
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "Waiting for a parent to allow leave"
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.bodySmall
+            }
             Button {
-              visible: !!self.paired
-              text: "Leave household"
+              visible: !!self.paired && hearth.status.pending_leave !== true
+              text: "Ask to leave"
               onClicked: root.askLeave()
             }
             Button {
@@ -1042,9 +1059,9 @@ Panel {
           anchors.fill: parent
           opened: root.confirmOpen
           message: root.confirmKind === "leave"
-            ? "Leave this household? This system will be released."
+            ? "Ask a parent to release this system from the household?"
             : ("Remove " + (root.confirmLabel || "this system") + " from this household? They will be released.")
-          confirmText: root.confirmKind === "leave" ? "Leave" : "Remove"
+          confirmText: root.confirmKind === "leave" ? "Ask" : "Remove"
           cancelText: "Cancel"
           foreground: root.foreground
           fontFamily: root.fontFamily

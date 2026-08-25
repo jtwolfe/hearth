@@ -388,6 +388,7 @@ impl Outbox {
                 id: a.id.clone(),
                 minutes: a.minutes,
                 from_name: a.from_name.clone(),
+                leave: a.leave,
             });
         }
         if let Some(used) = &self.override_used {
@@ -580,6 +581,9 @@ pub struct TimeAsk {
     pub granted_extra: Option<u32>,
     #[serde(default)]
     pub date_key: Option<String>,
+    /// Parent must Allow before the child is released. Not a time grant.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub leave: bool,
 }
 
 impl TimeAsk {
@@ -591,6 +595,14 @@ impl TimeAsk {
             minutes,
             granted_extra: None,
             date_key: None,
+            leave: false,
+        }
+    }
+
+    pub fn leave(id: String, from: String, from_name: String) -> Self {
+        Self {
+            leave: true,
+            ..Self::new(id, from, from_name, 0)
         }
     }
 }
@@ -668,6 +680,8 @@ pub struct Status {
     pub pairing: Option<Pairing>,
     pub asks: Vec<TimeAsk>,
     #[serde(default)]
+    pub pending_leave: bool,
+    #[serde(default)]
     pub mesh_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -716,6 +730,8 @@ pub enum Wire {
         id: String,
         minutes: u32,
         from_name: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        leave: bool,
     },
     UpdatePush,
     UpdateResult {
@@ -1277,6 +1293,7 @@ mod tests {
             minutes: 30,
             granted_extra: Some(30),
             date_key: Some(peer.date_key.clone()),
+            leave: false,
         }];
         let mut outbox = Outbox {
             authority: Some(Authority {
@@ -1313,6 +1330,7 @@ mod tests {
             minutes: 30,
             granted_extra: None,
             date_key: None,
+            leave: false,
         }];
         let mut outbox = Outbox::default();
         let mut telem = peer.telemetry();
@@ -1335,6 +1353,7 @@ mod tests {
             minutes: 30,
             granted_extra: Some(30),
             date_key: Some("2026-08-24|07:00".into()),
+            leave: false,
         }];
         let mut outbox = Outbox {
             authority: Some(Authority {
@@ -1373,6 +1392,7 @@ mod tests {
             minutes: 30,
             granted_extra: Some(30),
             date_key: Some("2026-08-24|07:00".into()),
+            leave: false,
         }];
         let mut outbox = Outbox {
             authority: Some(Authority {
@@ -1404,6 +1424,7 @@ mod tests {
             minutes: 30,
             granted_extra: Some(30),
             date_key: Some(peer.date_key.clone()),
+            leave: false,
         }];
         let mut telem = peer.telemetry();
         telem.extra_minutes = 30;

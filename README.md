@@ -155,7 +155,7 @@ hearth lock <id>
 hearth unlock <id>
 hearth update push <id>       # child applies omarchy-update -y
 hearth ask --minutes 30       # child: request more time
-hearth leave                  # child: leave the household and drop lock
+hearth leave                  # child: ask the parent to allow leave (does not leave yet)
 hearth forget <id>            # parent: remove a system (they are released)
 hearth policy set <id> --limit 120 --bedtime 20:30
 ```
@@ -202,7 +202,7 @@ tar -C "$stage" -czf hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz hearth hearth
 gh release create v${ver} ./hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Pin a release with `./install.sh --version v0.2.6`.
+Pin a release with `./install.sh --version v0.2.7`.
 
 Upgrade: `git pull && ./install.sh` (restarts the user unit, recopies QML). Schema 2 daemons keep a one-time `household.json.bak-v1` before the first schema-2 save; a rolled-back v1 daemon does not understand schema 2, so keep that backup if you might downgrade.
 
@@ -215,9 +215,9 @@ Same script, no sudo, no install hook:
 ./install.sh --uninstall --child    # child: tells the parent, then wipes household.json
 ```
 
-On a child, `--uninstall` also detects `role: child` in `household.json` if you omit `--child`. That **leaves** the household (parent drops the system when it is online) and deletes `household.json`. `endpoint.key` stays so a later join is the same Iroh identity.
+On a child, `--uninstall` also detects `role: child` in `household.json` if you omit `--child`. That asks the parent to allow leave (if hearthd is up), then deletes `household.json`. The parent still lists the system until they **Allow** that request or **Remove** it. `endpoint.key` stays so a later join is the same Iroh identity.
 
-From the parent bar, **Remove** on a system (with confirm) sends the same release: the child drops lock, pairing, and schedule even if you never uninstall there.
+A child cannot drop out on their own from the bar. **Ask to leave** notifies the parent; **Allow** releases them. **Remove** on the parent is the same release without a request.
 
 Omarchy may leave plugin backups at `~/.config/omarchy/plugins/.wolfe.hearth.bak.*`. The source checkout is separate.
 

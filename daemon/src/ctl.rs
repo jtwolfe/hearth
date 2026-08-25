@@ -61,7 +61,7 @@ enum Commands {
     },
     /// Read one JSON RPC object from stdin (panel uses this so secrets stay off argv).
     Rpc,
-    /// Child: tell the parent, then drop local pairing, lock, and schedule.
+    /// Child: ask the parent to release this system. Does not leave until they Allow.
     Leave,
     /// Parent: release a child system (they drop lock and pairing).
     Forget {
