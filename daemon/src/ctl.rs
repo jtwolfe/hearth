@@ -4,7 +4,7 @@ use hearth::ipc;
 use hearth::pairing;
 use hearth::policy;
 use hearth::proto::{Rpc, Schedule};
-use std::io::Read;
+use std::io::BufRead;
 
 
 #[derive(Parser)]
@@ -311,9 +311,12 @@ async fn main() -> anyhow::Result<()> {
 }
 
 fn read_rpc_stdin() -> anyhow::Result<Rpc> {
+    // One JSON object, one line. read_to_string waits for EOF; the bar's
+    // Quickshell Process write() never closes stdin, so Pair/lock/etc hung.
     let mut line = String::new();
     std::io::stdin()
-        .read_to_string(&mut line)
+        .lock()
+        .read_line(&mut line)
         .context("read rpc json")?;
     let line = line.trim();
     if line.is_empty() {

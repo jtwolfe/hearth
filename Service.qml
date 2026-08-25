@@ -94,6 +94,7 @@ QtObject {
     actionProcess.payload = JSON.stringify(obj) + "\n"
     actionProcess.command = ["hearth", "--json", "rpc"]
     root.busy = true
+    if (actionProcess.running) actionProcess.running = false
     actionProcess.running = true
   }
 
