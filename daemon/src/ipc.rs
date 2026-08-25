@@ -15,7 +15,9 @@ pub async fn bind() -> anyhow::Result<UnixListener> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    UnixListener::bind(&path).context("bind hearthd.sock")
+    let listener = UnixListener::bind(&path).context("bind hearthd.sock")?;
+    crate::store::set_mode_600(&path).context("chmod hearthd.sock")?;
+    Ok(listener)
 }
 
 pub async fn serve_one(stream: UnixStream, reply: RpcReply) -> anyhow::Result<()> {
@@ -130,6 +132,28 @@ mod tests {
             None => std::env::remove_var("HEARTH_LAN_PORT"),
         }
         let _ = std::fs::remove_dir_all(data);
+        let _ = std::fs::remove_dir_all(run);
+    }
+
+    #[tokio::test]
+    async fn bind_socket_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let _g = lan::ENV_LOCK.lock().await;
+        let run = store::test_dir();
+        let prev_run = std::env::var("XDG_RUNTIME_DIR").ok();
+        std::env::set_var("XDG_RUNTIME_DIR", &run);
+        let listener = bind().await.expect("bind");
+        let mode = std::fs::metadata(socket_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "hearthd.sock must not be world-readable");
+        drop(listener);
+        match prev_run {
+            Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+            None => std::env::remove_var("XDG_RUNTIME_DIR"),
+        }
         let _ = std::fs::remove_dir_all(run);
     }
 }

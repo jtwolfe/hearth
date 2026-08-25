@@ -1,8 +1,6 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
-import Quickshell
-import Quickshell.Io
 import qs.Commons
 import qs.Ui
 import "Model.js" as Model
@@ -12,6 +10,12 @@ Panel {
   moduleName: "wolfe.hearth"
   ipcTarget: "wolfe.hearth"
   manageIpc: false
+
+  // Injected by HearthBar.qml. The bar identifies popouts by the slot widget,
+  // not this nested panel — same contract as omarchy.clock / omarchy.weather.
+  property var anchorItem: null
+  property var hostWidget: null
+  readonly property var barIdentity: hostWidget || root
 
   property string focusSection: "list"
   property int deviceIndex: 0
@@ -68,16 +72,42 @@ Panel {
     return "Not in a household"
   }
 
-  Service { id: hearth }
-
-  LockOverlay {
-    hearth: hearth
-    anchorItem: button
+  Service {
+    id: hearth
+    settings: root.settings
   }
+  readonly property alias hearthService: hearth
 
   function close() {
     if (Date.now() < root.dismissArmedAt) return
     root.controller.hide()
+  }
+
+  function switchPanel(direction) {
+    if (root.bar && typeof root.bar.switchPanelFrom === "function")
+      return root.bar.switchPanelFrom(root.barIdentity, direction)
+    return false
+  }
+
+  function refresh() { hearth.refresh() }
+
+  function applyLockFromIpc(payloadJson) { hearth.applyLockPayload(payloadJson) }
+
+  function pairFromIpc() {
+    root.pairDetails = false
+    root.armDismiss()
+    Qt.callLater(function() { hearth.pairCreate() })
+    root.open()
+  }
+
+  function lockSelf() {
+    var id = (hearth.status.self && hearth.status.self.id) || (hearth.status.self && hearth.status.self.endpoint_id) || ""
+    if (id) hearth.lockDevice(id)
+  }
+
+  function unlockSelf() {
+    var id = (hearth.status.self && hearth.status.self.id) || (hearth.status.self && hearth.status.self.endpoint_id) || ""
+    if (id) hearth.unlockDevice(id)
   }
 
   function armDismiss() {
@@ -157,67 +187,10 @@ Panel {
     root.scheduleSaved = true
   }
 
-  // Bar.qml sizes the slot from this root's implicit size. Without these
-  // the icon loads, IPC works, and the slot is 0×0 — nothing to see.
-  implicitWidth: Math.max(button.implicitWidth, Style.bar.iconSlot)
-  implicitHeight: Math.max(button.implicitHeight, Style.bar.sizeHorizontal)
-
-  IpcHandler {
-    target: "wolfe.hearth"
-    function open() { root.open() }
-    function close() { root.close() }
-    function show() { root.open() }
-    function hide() { root.close() }
-    function toggle() { root.toggle() }
-    function refresh() { hearth.refresh() }
-    function pair() {
-      root.pairDetails = false
-      root.armDismiss()
-      Qt.callLater(function() { hearth.pairCreate() })
-      root.open()
-    }
-    function applyLock(payloadJson): string {
-      hearth.applyLockPayload(payloadJson)
-      return "ok"
-    }
-    function lock(): string {
-      var id = (hearth.status.self && hearth.status.self.id) || (hearth.status.self && hearth.status.self.endpoint_id) || ""
-      if (id) hearth.lockDevice(id)
-      return "ok"
-    }
-    function unlock(): string {
-      var id = (hearth.status.self && hearth.status.self.id) || (hearth.status.self && hearth.status.self.endpoint_id) || ""
-      if (id) hearth.unlockDevice(id)
-      return "ok"
-    }
-  }
-
-  BarIconButton {
-    id: button
-    anchors.fill: parent
-    bar: root.bar
-    tooltipText: "Hearth"
-    iconComponent: Component {
-      Item {
-        HearthIcon {
-          anchors.centerIn: parent
-          iconSize: Style.space(11)
-          color: root.barIconColor
-          ember: root.urgent
-          badge: hearth.alert
-        }
-      }
-    }
-    onPressed: function(buttonCode) {
-      if (buttonCode === Qt.MiddleButton) hearth.refresh()
-      else root.toggle()
-    }
-  }
-
   KeyboardPanel {
     id: panel
-    anchorItem: button
-    owner: root
+    anchorItem: root.anchorItem
+    owner: root.barIdentity
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
@@ -236,6 +209,7 @@ Panel {
       }
       onActivateRequested: {}
       onCloseRequested: root.close()
+      onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "p" || t === "P") {
           root.pairDetails = false
@@ -508,7 +482,7 @@ Panel {
               id: childOverrideField
               width: parent.width
               placeholderText: "Override code"
-              echoMode: TextInput.Password
+              password: true
               onActiveFocusChanged: root.editorFocused = activeFocus
               onAccepted: {
                 hearth.overrideRedeem(text)

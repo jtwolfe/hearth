@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Wayland
 import qs.Commons
+import qs.Ui
 import "Model.js" as Model
 
 // One overlay per bar-widget instance, on THIS instance's output only.
@@ -115,7 +116,7 @@ PanelWindow {
         id: codeField
         width: parent.width
         placeholderText: "Override code"
-        echoMode: TextInput.Password
+        password: true
         onAccepted: overlay.redeem()
       }
 

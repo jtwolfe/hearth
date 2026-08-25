@@ -1,8 +1,11 @@
+use anyhow::Context;
 use clap::{Parser, Subcommand};
 use hearth::ipc;
 use hearth::pairing;
 use hearth::policy;
 use hearth::proto::{Rpc, Schedule};
+use std::io::Read;
+
 
 #[derive(Parser)]
 #[command(name = "hearth", about = "Control Hearth, the Omarchy household mesh")]
@@ -56,6 +59,8 @@ enum Commands {
         #[command(subcommand)]
         action: MessageCmd,
     },
+    /// Read one JSON RPC object from stdin (panel uses this so secrets stay off argv).
+    Rpc,
 }
 
 #[derive(Subcommand)]
@@ -167,6 +172,7 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let rpc = match cli.command {
+        Commands::Rpc => read_rpc_stdin()?,
         Commands::Status => Rpc::Status,
         Commands::Pair { action } => match action {
             PairCmd::Create => Rpc::PairCreate,
@@ -176,6 +182,7 @@ async fn main() -> anyhow::Result<()> {
                 code,
             } => Rpc::PairJoin {
                 code: join_blob(&input, words.as_deref(), code.as_deref())?,
+                words: None,
             },
             PairCmd::Confirm { name } => Rpc::PairConfirm { name },
             PairCmd::Cancel => Rpc::PairCancel,
@@ -293,6 +300,18 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn read_rpc_stdin() -> anyhow::Result<Rpc> {
+    let mut line = String::new();
+    std::io::stdin()
+        .read_to_string(&mut line)
+        .context("read rpc json")?;
+    let line = line.trim();
+    if line.is_empty() {
+        anyhow::bail!("need a JSON rpc on stdin");
+    }
+    serde_json::from_str(line).context("parse rpc json")
 }
 
 fn join_blob(

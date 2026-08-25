@@ -34,8 +34,15 @@ jobs:
           assert m["schemaVersion"] == 1
           assert m["id"] == "wolfe.hearth"
           assert "bar-widget" in m["kinds"]
-          assert m["entryPoints"]["barWidget"] == "Panel.qml"
-          for p in ("Panel.qml", "Service.qml", "Model.js", "HearthIcon.qml"):
+          assert m["entryPoints"]["barWidget"] == "HearthBar.qml"
+          for p in (
+              "HearthBar.qml",
+              "Panel.qml",
+              "Service.qml",
+              "Model.js",
+              "HearthIcon.qml",
+              "LockOverlay.qml",
+          ):
               assert pathlib.Path(p).is_file(), p
           print("plugin contract ok")
           PY
