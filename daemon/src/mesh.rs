@@ -15,8 +15,8 @@ use tracing::{debug, info, warn};
 
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const SEND_SYNC_TIMEOUT: Duration = Duration::from_secs(10);
-pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(10);
-pub const PEER_DOWN_AFTER: Duration = Duration::from_secs(45);
+pub const HEARTBEAT_EVERY: Duration = Duration::from_secs(2);
+pub const PEER_DOWN_AFTER: Duration = Duration::from_secs(12);
 
 /// Load `endpoint.key` or mint one and persist it (0o600) before the first bind.
 pub fn load_or_create_key(path: &Path) -> anyhow::Result<SecretKey> {
