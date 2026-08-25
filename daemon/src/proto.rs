@@ -647,6 +647,8 @@ pub struct Pairing {
     #[serde(default)]
     pub guest_name: Option<String>,
     #[serde(default)]
+    pub guest_hostname: Option<String>,
+    #[serde(default)]
     pub expires_at: String,
     /// Computed in `status()`, never persisted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

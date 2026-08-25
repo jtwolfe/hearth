@@ -21,6 +21,8 @@ Panel {
   property string joinWords: ""
   property string joinTicket: ""
   property bool pairDetails: false
+  property bool editorFocused: false
+  property bool scheduleSaved: false
   property string screen: "home"
   property double dismissArmedAt: 0
   property string scheduleDeviceId: ""
@@ -91,12 +93,19 @@ Panel {
     root.scheduleDraft = Model.cloneSchedule(device.schedule)
     root.scheduleDay = "mon"
     root.scheduleNonce = root.scheduleNonce + 1
+    root.scheduleSaved = false
     root.screen = "schedule"
+    Qt.callLater(root.fillScheduleFields)
+  }
+
+  function fillScheduleFields() {
+    if (bedtimeField) bedtimeField.text = root.editPlan.bedtime || ""
+    if (wakeField) wakeField.text = root.editPlan.wake || ""
   }
 
   function updateEditPlan(fields) {
     root.scheduleDraft = Model.patchDay(root.scheduleDraft, root.scheduleDay, fields)
-    root.scheduleNonce = root.scheduleNonce + 1
+    root.scheduleSaved = false
   }
 
   function commitTime(key, text) {
@@ -145,8 +154,7 @@ Panel {
     root.scheduleDraft = n.schedule
     root.scheduleNonce = root.scheduleNonce + 1
     hearth.setSchedule(root.scheduleDeviceId, JSON.stringify(n.schedule))
-    root.armDismiss()
-    root.screen = "home"
+    root.scheduleSaved = true
   }
 
   // Bar.qml sizes the slot from this root's implicit size. Without these
@@ -219,6 +227,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      blocked: root.scheduleScreen || root.pairingJoin || root.editorFocused
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) { root.cursorActive = true; return }
         if (dy !== 0 && kids.length) {
@@ -316,7 +325,7 @@ Panel {
                 RowLayout {
                   width: parent.width
                   Text {
-                    text: kid.name + (Model.threadUnread(kid) ? (" · " + Model.threadUnread(kid)) : "")
+                    text: Model.deviceLabel(kid) + (Model.threadUnread(kid) ? (" · " + Model.threadUnread(kid)) : "")
                     color: root.foreground
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -343,6 +352,14 @@ Panel {
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                 }
+                Text {
+                  width: parent.width
+                  wrapMode: Text.WordWrap
+                  text: Model.scheduleSummary(kid)
+                  color: root.dim
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
                 Row {
                   spacing: Style.space(8)
                   Button {
@@ -364,14 +381,25 @@ Panel {
                   }
                 }
                 Repeater {
-                  model: Model.threadTail(kid, 4)
-                  Text {
+                  model: Model.threadVisible(kid, root.self.id, 5)
+                  Column {
                     width: kidCol.width
-                    wrapMode: Text.WordWrap
-                    text: modelData.body || ""
-                    color: modelData.from === root.self.id ? root.dim : root.foreground
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.bodySmall
+                    spacing: 0
+                    Text {
+                      width: parent.width
+                      text: Model.messageByline(modelData, hearth.status)
+                      color: root.dim
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.caption
+                    }
+                    Text {
+                      width: parent.width
+                      wrapMode: Text.WordWrap
+                      text: modelData.body || ""
+                      color: modelData.from === root.self.id ? root.dim : root.foreground
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                    }
                   }
                 }
                 Row {
@@ -381,7 +409,10 @@ Panel {
                     id: kidMsg
                     width: Math.max(Style.space(80), parent.width - Style.space(80))
                     placeholderText: "Message"
-                    onActiveFocusChanged: if (activeFocus) hearth.messageRead(kid.id)
+                    onActiveFocusChanged: {
+                      root.editorFocused = activeFocus
+                      if (activeFocus) hearth.messageRead(kid.id)
+                    }
                   }
                   Button {
                     text: "Send"
@@ -454,6 +485,15 @@ Panel {
               visible: !!self.paired
               width: parent.width
               wrapMode: Text.WordWrap
+              text: Model.deviceLabel(self)
+              color: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+            }
+            Text {
+              visible: !!self.paired
+              width: parent.width
+              wrapMode: Text.WordWrap
               text: Model.scheduleSummary(self)
               color: root.dim
               font.family: root.fontFamily
@@ -469,6 +509,7 @@ Panel {
               width: parent.width
               placeholderText: "Override code"
               echoMode: TextInput.Password
+              onActiveFocusChanged: root.editorFocused = activeFocus
               onAccepted: {
                 hearth.overrideRedeem(text)
                 text = ""
@@ -494,20 +535,31 @@ Panel {
               width: parent.width
               spacing: Style.space(8)
               Text {
-                text: "Messages"
+                text: Model.deviceLabel(root.parentPeer) || "Messages"
                 color: root.foreground
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.body
               }
               Repeater {
-                model: Model.threadTail(root.parentPeer, 8)
-                Text {
+                model: Model.threadVisible(root.parentPeer, root.self.id, 5)
+                Column {
                   width: parent.width
-                  wrapMode: Text.WordWrap
-                  text: modelData.body || ""
-                  color: modelData.from === root.self.id ? root.dim : root.foreground
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                  spacing: 0
+                  Text {
+                    width: parent.width
+                    text: Model.messageByline(modelData, hearth.status)
+                    color: root.dim
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                  Text {
+                    width: parent.width
+                    wrapMode: Text.WordWrap
+                    text: modelData.body || ""
+                    color: modelData.from === root.self.id ? root.dim : root.foreground
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
                 }
               }
               Row {
@@ -518,6 +570,7 @@ Panel {
                   width: Math.max(Style.space(80), parent.width - Style.space(80))
                   placeholderText: "Message"
                   onActiveFocusChanged: {
+                    root.editorFocused = activeFocus
                     if (activeFocus && root.parentPeer && root.parentPeer.id)
                       hearth.messageRead(root.parentPeer.id)
                   }
@@ -732,12 +785,14 @@ Panel {
               width: parent.width
               wrapMode: TextEdit.Wrap
               placeholderText: "word one two three …"
+              onActiveFocusChanged: root.editorFocused = activeFocus
               onTextChanged: root.joinWords = text
             }
             TextField {
               id: codeField
               width: parent.width
               placeholderText: "Session code"
+              onActiveFocusChanged: root.editorFocused = activeFocus
               onTextChanged: root.joinCode = text
             }
             Button {
@@ -762,6 +817,7 @@ Panel {
               visible: root.pairDetails
               width: parent.width
               placeholderText: "hearth1:…"
+              onActiveFocusChanged: root.editorFocused = activeFocus
               onTextChanged: root.joinTicket = text
             }
             Button {
@@ -810,8 +866,12 @@ Panel {
                   text: Model.weekdayLabel(modelData)
                   selected: root.scheduleDay === modelData
                   onClicked: {
+                    if (bedtimeField) root.commitTime("bedtime", bedtimeField.text)
+                    if (wakeField) root.commitTime("wake", wakeField.text)
                     root.scheduleDay = modelData
                     root.scheduleNonce = root.scheduleNonce + 1
+                    root.scheduleSaved = false
+                    Qt.callLater(root.fillScheduleFields)
                   }
                 }
               }
@@ -822,22 +882,34 @@ Panel {
               Button {
                 text: "Weekdays"
                 onClicked: {
+                  if (bedtimeField) root.commitTime("bedtime", bedtimeField.text)
+                  if (wakeField) root.commitTime("wake", wakeField.text)
                   root.scheduleDraft = Model.copyPlanToDays(root.scheduleDraft, root.scheduleDay, ["mon", "tue", "wed", "thu", "fri"])
                   root.scheduleNonce = root.scheduleNonce + 1
+                  root.scheduleSaved = false
+                  Qt.callLater(root.fillScheduleFields)
                 }
               }
               Button {
                 text: "Weekend"
                 onClicked: {
+                  if (bedtimeField) root.commitTime("bedtime", bedtimeField.text)
+                  if (wakeField) root.commitTime("wake", wakeField.text)
                   root.scheduleDraft = Model.copyPlanToDays(root.scheduleDraft, root.scheduleDay, ["sat", "sun"])
                   root.scheduleNonce = root.scheduleNonce + 1
+                  root.scheduleSaved = false
+                  Qt.callLater(root.fillScheduleFields)
                 }
               }
               Button {
                 text: "Copy to all days"
                 onClicked: {
+                  if (bedtimeField) root.commitTime("bedtime", bedtimeField.text)
+                  if (wakeField) root.commitTime("wake", wakeField.text)
                   root.scheduleDraft = Model.copyPlanToDays(root.scheduleDraft, root.scheduleDay, Model.weekdayKeys())
                   root.scheduleNonce = root.scheduleNonce + 1
+                  root.scheduleSaved = false
+                  Qt.callLater(root.fillScheduleFields)
                 }
               }
             }
@@ -849,7 +921,10 @@ Panel {
               value: root.editPlan.cap_minutes || 0
               foreground: root.foreground
               fontFamily: root.fontFamily
-              onModified: function(v) { root.updateEditPlan({ cap_minutes: v }) }
+              onModified: function(v) {
+                root.updateEditPlan({ cap_minutes: v })
+                root.scheduleSaved = false
+              }
             }
             Text {
               text: "Bedtime (HH:MM)"
@@ -858,9 +933,10 @@ Panel {
               font.pixelSize: Style.font.caption
             }
             TextField {
+              id: bedtimeField
               width: parent.width
-              text: root.editPlan.bedtime || ""
               placeholderText: "20:30"
+              onActiveFocusChanged: root.editorFocused = activeFocus
               onEditingFinished: root.commitTime("bedtime", text)
             }
             Text {
@@ -870,9 +946,10 @@ Panel {
               font.pixelSize: Style.font.caption
             }
             TextField {
+              id: wakeField
               width: parent.width
-              text: root.editPlan.wake || ""
               placeholderText: "07:00"
+              onActiveFocusChanged: root.editorFocused = activeFocus
               onEditingFinished: root.commitTime("wake", text)
             }
             Text {
@@ -890,12 +967,14 @@ Panel {
                   width: Math.floor((parent.width - Style.space(60)) / 2)
                   text: modelData.start || ""
                   placeholderText: "07:00"
+                  onActiveFocusChanged: root.editorFocused = activeFocus
                   onEditingFinished: root.commitWindow(index, text, undefined)
                 }
                 TextField {
                   width: Math.floor((parent.width - Style.space(60)) / 2)
                   text: modelData.end || ""
                   placeholderText: "20:30"
+                  onActiveFocusChanged: root.editorFocused = activeFocus
                   onEditingFinished: root.commitWindow(index, undefined, text)
                 }
                 Button {
@@ -917,6 +996,15 @@ Panel {
             Button {
               text: "Save"
               onClicked: root.saveSchedule()
+            }
+            Text {
+              visible: root.scheduleSaved
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "Saved on this system. The child picks it up when online."
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
             }
           }
 
