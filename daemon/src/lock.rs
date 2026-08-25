@@ -54,13 +54,10 @@ pub fn primary_reason(s: &LockState) -> Option<&'static str> {
     if !is_locked(s) {
         return None;
     }
-    if let Some(r) = s.reasons.first() {
-        return Some(r.label());
-    }
     if s.parent_lock {
         return Some(REASON_PARENT);
     }
-    None
+    s.reasons.first().map(|r| r.label())
 }
 
 pub fn parse_override_until(raw: Option<&str>) -> Option<DateTime<Local>> {
@@ -252,6 +249,17 @@ mod tests {
         let state = LockState {
             parent_lock: true,
             reasons: Vec::new(),
+            override_until: None,
+        };
+        assert!(is_locked(&state));
+        assert_eq!(primary_reason(&state), Some(REASON_PARENT));
+    }
+
+    #[test]
+    fn parent_lock_reason_wins_over_schedule() {
+        let state = LockState {
+            parent_lock: true,
+            reasons: vec![LockReason::Bedtime, LockReason::Window],
             override_until: None,
         };
         assert!(is_locked(&state));

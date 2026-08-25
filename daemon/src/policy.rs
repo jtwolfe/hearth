@@ -226,12 +226,14 @@ pub fn sync_device_at(d: &mut Device, now: DateTime<Local>) {
         d.parent_lock || !reasons.is_empty()
     };
     d.locked = locked;
+    // Manual parent lock wins the reason and stays on until Unlock, even
+    // inside an allowed window. Override codes still bypass (locked=false).
     d.lock_reason = if !locked {
         None
-    } else if let Some(r) = reasons.first() {
-        Some(r.label().to_string())
     } else if d.parent_lock {
         Some(lock::REASON_PARENT.to_string())
+    } else if let Some(r) = reasons.first() {
+        Some(r.label().to_string())
     } else {
         None
     };
@@ -656,6 +658,50 @@ mod tests {
         evaluate_at(&mut h, now);
         assert!(!h.self_device.locked);
         assert!(h.self_device.lock_reason.is_none());
+    }
+
+    #[test]
+    fn parent_lock_stays_on_inside_allowed_window() {
+        let now = local(2026, 8, 24, 12, 0);
+        let mut h = child_at(now);
+        for day in h.self_device.schedule.weekdays.days_mut() {
+            day.windows = vec![TimeWindow {
+                start: "07:00".into(),
+                end: "20:30".into(),
+            }];
+            day.bedtime.clear();
+            day.cap_minutes = 0;
+        }
+        evaluate_at(&mut h, now);
+        assert!(!h.self_device.locked);
+        h.self_device.parent_lock = true;
+        evaluate_at(&mut h, now);
+        assert!(h.self_device.locked);
+        assert_eq!(
+            h.self_device.lock_reason.as_deref(),
+            Some(lock::REASON_PARENT)
+        );
+        h.self_device.parent_lock = false;
+        evaluate_at(&mut h, now);
+        assert!(!h.self_device.locked);
+    }
+
+    #[test]
+    fn parent_lock_reason_overrides_bedtime_label() {
+        let now = local(2026, 8, 24, 21, 0);
+        let mut h = child_at(now);
+        evaluate_at(&mut h, now);
+        assert_eq!(
+            h.self_device.lock_reason.as_deref(),
+            Some(lock::REASON_BEDTIME)
+        );
+        h.self_device.parent_lock = true;
+        evaluate_at(&mut h, now);
+        assert!(h.self_device.locked);
+        assert_eq!(
+            h.self_device.lock_reason.as_deref(),
+            Some(lock::REASON_PARENT)
+        );
     }
 
     #[test]
