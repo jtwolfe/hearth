@@ -455,7 +455,7 @@ mod tests {
 
     #[test]
     fn words_roundtrip_32_byte_endpoint() {
-        let id = "e40273ba839b8e8570bed0e337d3aafc75aab0af6a09eab75556c4c9c97906f8";
+        let id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
         let words = endpoint_words(id);
         assert_eq!(words.len(), 24);
         let back = words_to_endpoint_id(&words.join(" ")).unwrap();
@@ -497,7 +497,7 @@ mod tests {
             &mut p,
             "abcdef0123456789deadbeef",
             Some("Ada".into()),
-            Some("LuxNoir".into()),
+            Some("kid-omarchy".into()),
         );
         assert_eq!(guest_label(&p), "Ada");
     }
@@ -509,7 +509,7 @@ mod tests {
             &mut p,
             "child-a",
             Some("Ada".into()),
-            Some("LuxNoir".into()),
+            Some("kid-omarchy".into()),
         ));
         assert_eq!(p.guest_id.as_deref(), Some("child-a"));
         assert!(!record_guest_if_vacant(
@@ -520,7 +520,7 @@ mod tests {
         ));
         assert_eq!(p.guest_id.as_deref(), Some("child-a"));
         assert_eq!(p.guest_name.as_deref(), Some("Ada"));
-        assert_eq!(p.guest_hostname.as_deref(), Some("LuxNoir"));
+        assert_eq!(p.guest_hostname.as_deref(), Some("kid-omarchy"));
         assert!(record_guest_if_vacant(&mut p, "child-a", None, None));
         assert_eq!(p.guest_name.as_deref(), Some("Ada"));
     }
