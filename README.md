@@ -121,7 +121,8 @@ After that, reconnect is endpoint-id → hole punch. School NATs often need a re
 Parental lock is a Hearth overlay, not `omarchy.lock` / the child's login password.
 
 - One overlay per bar instance, on **that** screen only (Omarchy instantiates the widget once per monitor).
-- Visibility is polled `status.self.locked`.
+- Card uses the same popup tokens as the bar menu (`Color.popups`, `Border.surfaceSpec`).
+- Visibility is polled `status.self.locked` and only while the child is paired.
 - If hearthd dies, the next failed status poll drops the overlay (**fail-open**).
 - Exclusive layer-shell does not eat compositor binds: Super+Ctrl+L, Super+Return, and the Omarchy menu still fire (**bind passthrough**). The overlay cannot be dismissed with the child's login password.
 
@@ -154,6 +155,8 @@ hearth lock <id>
 hearth unlock <id>
 hearth update push <id>       # child applies omarchy-update -y
 hearth ask --minutes 30       # child: request more time
+hearth leave                  # child: leave the household and drop lock
+hearth forget <id>            # parent: remove a system (they are released)
 hearth policy set <id> --limit 120 --bedtime 20:30
 ```
 
@@ -199,7 +202,7 @@ tar -C "$stage" -czf hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz hearth hearth
 gh release create v${ver} ./hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Pin a release with `./install.sh --version v0.2.4`.
+Pin a release with `./install.sh --version v0.2.5`.
 
 Upgrade: `git pull && ./install.sh` (restarts the user unit, recopies QML). Schema 2 daemons keep a one-time `household.json.bak-v1` before the first schema-2 save; a rolled-back v1 daemon does not understand schema 2, so keep that backup if you might downgrade.
 
@@ -208,14 +211,13 @@ Upgrade: `git pull && ./install.sh` (restarts the user unit, recopies QML). Sche
 Same script, no sudo, no install hook:
 
 ```
-./install.sh --uninstall
+./install.sh --uninstall            # parent: keeps pairing under ~/.local/share/hearth
+./install.sh --uninstall --child    # child: tells the parent, then wipes household.json
 ```
 
-That removes the bar plugin, the user unit, and `hearth`/`hearthd`. Pairing and policy stay in `~/.local/share/hearth` until you delete them:
+On a child, `--uninstall` also detects `role: child` in `household.json` if you omit `--child`. That **leaves** the household (parent drops the system when it is online) and deletes `household.json`. `endpoint.key` stays so a later join is the same Iroh identity.
 
-```
-rm -rf ~/.local/share/hearth
-```
+From the parent bar, **Remove** on a system (with confirm) sends the same release: the child drops lock, pairing, and schedule even if you never uninstall there.
 
 Omarchy may leave plugin backups at `~/.config/omarchy/plugins/.wolfe.hearth.bak.*`. The source checkout is separate.
 

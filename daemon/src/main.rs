@@ -332,6 +332,8 @@ async fn handle(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         Rpc::PairConfirm { name } => handle_pair_confirm(app, name).await,
         Rpc::PairCancel => handle_pair_cancel(app).await,
         Rpc::UpdatePush { id } => handle_update_push(app, id).await,
+        Rpc::Leave => handle_leave(app).await,
+        Rpc::Forget { id } => handle_forget(app, id).await,
         rpc => handle_other(app, rpc).await,
     }
 }
@@ -352,8 +354,10 @@ async fn handle_other(app: Arc<Mutex<App>>, rpc: Rpc) -> RpcReply {
         | Rpc::PairJoin { .. }
         | Rpc::PairConfirm { .. }
         | Rpc::PairCancel
-        | Rpc::UpdatePush { .. } => {
-            unreachable!("pairing and update-push rpcs are handled separately")
+        | Rpc::UpdatePush { .. }
+        | Rpc::Leave
+        | Rpc::Forget { .. } => {
+            unreachable!("pairing, leave, forget, and update-push rpcs are handled separately")
         }
         Rpc::Grant {
             id,
@@ -944,6 +948,21 @@ async fn handle_mesh_event(app: &Arc<Mutex<App>>, ev: MeshEvent) {
                         }
                         false
                     }
+                    Wire::Forget => {
+                        if local_is_parent {
+                            if g.household.forget_peer(&id).is_ok() {
+                                info!(peer = %id, "peer left");
+                                refresh_peers = true;
+                            }
+                        } else if g.household.peers.contains_key(&id) {
+                            g.household.leave_household();
+                            policy::evaluate(&mut g.household);
+                            hint_overlay = true;
+                            refresh_peers = true;
+                            info!("released from household");
+                        }
+                        false
+                    }
                     Wire::PairOffer { .. } | Wire::PairAck { .. } => false,
                 };
                 persist(&g.household);
@@ -1311,6 +1330,88 @@ async fn handle_pair_cancel(app: Arc<Mutex<App>>) -> RpcReply {
         ok: true,
         error: None,
         status: Some(snapshot(&g)),
+    }
+}
+
+async fn handle_leave(app: Arc<Mutex<App>>) -> RpcReply {
+    let (mesh, targets, blocked) = {
+        let g = app.lock().await;
+        (
+            g.mesh.clone(),
+            g.household.parent_peer_ids(),
+            matches!(g.household.role, Role::Parent),
+        )
+    };
+    if blocked {
+        let g = app.lock().await;
+        return RpcReply {
+            ok: false,
+            error: Some("parent removes a system instead".into()),
+            status: Some(snapshot(&g)),
+        };
+    }
+    for raw in targets {
+        if let Some(to) = parse_eid(&raw) {
+            if to != mesh.id() {
+                let _ = mesh.send_sync(to, Wire::Forget).await;
+            }
+        }
+    }
+    {
+        let mut g = app.lock().await;
+        g.household.leave_household();
+        policy::evaluate(&mut g.household);
+        persist(&g.household);
+        take_overlay_hint(&mut g, true);
+    }
+    let _ = mesh.set_peers(BTreeSet::new()).await;
+    info!("left household");
+    let g = app.lock().await;
+    RpcReply {
+        ok: true,
+        error: None,
+        status: Some(snapshot(&g)),
+    }
+}
+
+async fn handle_forget(app: Arc<Mutex<App>>, id: String) -> RpcReply {
+    let (mesh, blocked) = {
+        let g = app.lock().await;
+        (g.mesh.clone(), !matches!(g.household.role, Role::Parent))
+    };
+    if blocked {
+        let g = app.lock().await;
+        return RpcReply {
+            ok: false,
+            error: Some("child leaves the household instead".into()),
+            status: Some(snapshot(&g)),
+        };
+    }
+    if let Some(to) = parse_eid(&id) {
+        if to != mesh.id() {
+            let _ = mesh.send_sync(to, Wire::Forget).await;
+        }
+    }
+    let mut g = app.lock().await;
+    match g.household.forget_peer(&id) {
+        Ok(_) => {
+            persist(&g.household);
+            let peers = allowlist(&g.household);
+            drop(g);
+            let _ = mesh.set_peers(peers).await;
+            info!(peer = %id, "removed system");
+            let g = app.lock().await;
+            RpcReply {
+                ok: true,
+                error: None,
+                status: Some(snapshot(&g)),
+            }
+        }
+        Err(e) => RpcReply {
+            ok: false,
+            error: Some(e.to_string()),
+            status: Some(snapshot(&g)),
+        },
     }
 }
 

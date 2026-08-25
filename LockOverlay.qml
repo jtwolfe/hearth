@@ -10,6 +10,7 @@ import "Model.js" as Model
 // Do not wrap in Variants { model: Quickshell.screens } — that is N×N on dual-head.
 // Exclusive layer-shell does not eat Hyprland dispatcher binds (Super+Ctrl+L,
 // Super+Return, Omarchy menu). Overlay cannot be dismissed with the login password.
+// Card tokens match KeyboardPanel (Color.popups + Border.surfaceSpec).
 PanelWindow {
   id: overlay
 
@@ -21,12 +22,19 @@ PanelWindow {
     var role = (hearth && hearth.status) ? hearth.status.role : ""
     return role === "child" || self.role === "child"
   }
-  readonly property bool statusLocked: overlay.isChild && overlay.self && overlay.self.locked === true
-  readonly property bool showLock: overlay.statusLocked || (overlay.isChild && !!(hearth && hearth.hintLocked))
+  readonly property bool paired: overlay.self && overlay.self.paired === true
+  readonly property bool statusLocked: overlay.isChild && overlay.paired && overlay.self && overlay.self.locked === true
+  readonly property bool showLock: overlay.statusLocked || (overlay.isChild && overlay.paired && !!(hearth && hearth.hintLocked))
   readonly property string reasonText: overlay.self.lock_reason || (hearth && hearth.hintReason) || "Locked by parent"
+  readonly property string subtitleText: overlay.reasonText === "Time's up"
+    ? Model.formatMinutes(Model.remaining(overlay.self)) + " remaining"
+    : (overlay.self.wake ? "Wake " + overlay.self.wake : "Ask a parent to unlock")
   readonly property int bypassMinutes: Model.overrideMinutes(overlay.self)
   readonly property string unreadBody: Model.latestUnreadBody(hearth ? hearth.status : null, overlay.self.id)
   readonly property var anchorWindow: overlay.anchorItem && overlay.anchorItem.QsWindow ? overlay.anchorItem.QsWindow.window : null
+  readonly property color fg: Color.popups.text
+  readonly property color dim: Qt.darker(overlay.fg, 1.55)
+  readonly property var cardBorder: Border.surfaceSpec("popups", "border", Color.popups.border, Math.max(1, Style.space(2)))
 
   screen: overlay.anchorWindow ? overlay.anchorWindow.screen : null
   visible: overlay.showLock
@@ -45,8 +53,7 @@ PanelWindow {
 
   Rectangle {
     anchors.fill: parent
-    color: Qt.rgba(0, 0, 0, 0.82)
-
+    color: Util.alpha(Color.background, 0.7)
     MouseArea {
       anchors.fill: parent
       acceptedButtons: Qt.AllButtons
@@ -54,16 +61,15 @@ PanelWindow {
     }
   }
 
-  Rectangle {
+  BorderSurface {
     id: card
     anchors.centerIn: parent
-    width: Math.min(parent.width - Style.space(48), Style.space(420))
-    implicitHeight: col.implicitHeight + Style.space(40)
-    height: implicitHeight
-    radius: Style.space(12)
-    color: Color.background
-    border.width: 1
-    border.color: Qt.rgba(1, 1, 1, 0.12)
+    width: Math.min(parent.width - Style.space(48), Style.space(380))
+    height: col.implicitHeight + card.contentTopInset + card.contentBottomInset
+    color: Color.popups.background
+    borderSpec: overlay.cardBorder
+    padding: Style.spacing.popupPadding
+    radius: Style.cornerRadius
 
     MouseArea {
       anchors.fill: parent
@@ -75,39 +81,32 @@ PanelWindow {
       id: col
       anchors.left: parent.left
       anchors.right: parent.right
-      anchors.verticalCenter: parent.verticalCenter
-      anchors.margins: Style.space(20)
+      anchors.top: parent.top
+      anchors.leftMargin: card.contentLeftInset
+      anchors.rightMargin: card.contentRightInset
+      anchors.topMargin: card.contentTopInset
       spacing: Style.space(12)
 
-      Text {
+      PanelHero {
         width: parent.width
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.WordWrap
-        text: overlay.reasonText
-        color: Color.foreground
-        font.family: Style.font.family
-        font.pixelSize: Style.font.heading
-      }
-
-      Text {
-        width: parent.width
-        horizontalAlignment: Text.AlignHCenter
-        wrapMode: Text.WordWrap
-        text: overlay.reasonText === "Time's up"
-          ? Model.formatMinutes(Model.remaining(overlay.self)) + " remaining"
-          : (overlay.self.wake ? "Wake " + overlay.self.wake : "Ask a parent to unlock")
-        color: Qt.darker(Color.foreground, 1.55)
-        font.family: Style.font.family
-        font.pixelSize: Style.font.bodySmall
+        title: overlay.reasonText
+        meta: overlay.subtitleText
+        foreground: overlay.fg
+        fontFamily: Style.font.family
+        iconComponent: Component {
+          HearthIcon {
+            iconSize: Style.font.display
+            color: overlay.fg
+          }
+        }
       }
 
       Text {
         visible: overlay.unreadBody.length > 0
         width: parent.width
-        horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
         text: overlay.unreadBody
-        color: Color.foreground
+        color: overlay.fg
         font.family: Style.font.family
         font.pixelSize: Style.font.bodySmall
       }
@@ -117,21 +116,22 @@ PanelWindow {
         width: parent.width
         placeholderText: "Override code"
         password: true
+        foreground: overlay.fg
         onAccepted: overlay.redeem()
       }
 
       Button {
         width: parent.width
         text: "Unlock"
+        foreground: overlay.fg
         onClicked: overlay.redeem()
       }
 
       Text {
         width: parent.width
-        horizontalAlignment: Text.AlignHCenter
         wrapMode: Text.WordWrap
         text: "bypasses lock for " + overlay.bypassMinutes + " minutes"
-        color: Qt.darker(Color.foreground, 1.55)
+        color: overlay.dim
         font.family: Style.font.family
         font.pixelSize: Style.font.caption
       }

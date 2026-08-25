@@ -135,6 +135,8 @@ QtObject {
   }
   function message(id, text) { runRpc({ method: "message_send", id: id, body: String(text) }) }
   function messageRead(id) { runRpc({ method: "message_read", id: id }) }
+  function leave() { runRpc({ method: "leave" }) }
+  function forget(id) { runRpc({ method: "forget", id: id }) }
 
   property Timer poll: Timer {
     interval: root.selfLocked || root.hintLocked ? 500 : (root.refreshIntervalSec * 1000)
