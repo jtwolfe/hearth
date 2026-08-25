@@ -195,6 +195,58 @@ impl Household {
         Ok(device)
     }
 
+    /// Drop a peer and every thread/outbox/ask tied to them.
+    pub fn forget_peer(&mut self, id: &str) -> anyhow::Result<Device> {
+        if id == self.self_device.id || id == self.self_device.endpoint_id {
+            anyhow::bail!("cannot remove this system");
+        }
+        let peer = self
+            .peers
+            .remove(id)
+            .ok_or_else(|| anyhow::anyhow!("unknown system"))?;
+        self.messages.remove(id);
+        self.seen_message_ids.remove(id);
+        self.outbox.remove(id);
+        self.asks.retain(|a| a.from != id);
+        Ok(peer)
+    }
+
+    pub fn parent_peer_ids(&self) -> Vec<String> {
+        self.peers
+            .values()
+            .filter(|d| matches!(d.role, Role::Parent))
+            .map(|d| {
+                if !d.endpoint_id.is_empty() {
+                    d.endpoint_id.clone()
+                } else {
+                    d.id.clone()
+                }
+            })
+            .filter(|s| !s.is_empty())
+            .collect()
+    }
+
+    /// Child leaves the household: no peers, no parent lock, no leftover
+    /// bedtime/cap. Parent identity (`endpoint.key`) is unchanged.
+    pub fn leave_household(&mut self) {
+        self.peers.clear();
+        self.asks.clear();
+        self.messages.clear();
+        self.seen_message_ids.clear();
+        self.outbox.clear();
+        self.pairing = None;
+        if matches!(self.role, Role::Child) {
+            self.self_device.paired = false;
+            self.self_device.schedule = Schedule::default_parent();
+            self.self_device.schedule_revision = 0;
+            self.self_device.r#override = None;
+            self.self_device.override_until = None;
+            self.self_device.extra_minutes = 0;
+            crate::lock::apply_parent_lock(&mut self.self_device, false);
+            crate::policy::denormalize_today(&mut self.self_device);
+        }
+    }
+
     pub fn peer_mut(&mut self, id: &str) -> Option<&mut Device> {
         if self.self_device.id == id {
             Some(&mut self.self_device)
@@ -1781,5 +1833,42 @@ mod tests {
             }
             other => panic!("expected New, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn forget_peer_drops_threads_and_asks() {
+        let mut h = parent_with_child();
+        h.send_message("child", "later".into()).unwrap();
+        h.asks.push(TimeAsk::new(
+            fresh_ask_id("rm"),
+            "child".into(),
+            "ada".into(),
+            30,
+        ));
+        let peer = h.forget_peer("child").unwrap();
+        assert_eq!(peer.id, "child");
+        assert!(h.peers.is_empty());
+        assert!(h.messages.is_empty());
+        assert!(h.outbox.is_empty());
+        assert!(h.asks.iter().all(|a| a.from != "child"));
+        assert!(h.forget_peer("parent").is_err());
+        assert!(h.forget_peer("missing").is_err());
+    }
+
+    #[test]
+    fn leave_household_unlocks_child() {
+        let mut h = child_with_parent();
+        h.self_device.paired = true;
+        crate::lock::apply_parent_lock(&mut h.self_device, true);
+        h.send_message("parent", "hi".into()).unwrap();
+        assert!(h.self_device.parent_lock);
+        h.leave_household();
+        crate::policy::evaluate(&mut h);
+        assert!(h.peers.is_empty());
+        assert!(h.messages.is_empty());
+        assert!(!h.self_device.paired);
+        assert!(!h.self_device.parent_lock);
+        assert!(!h.self_device.locked);
+        assert!(h.self_device.lock_reason.is_none());
     }
 }

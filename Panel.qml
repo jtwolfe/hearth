@@ -34,6 +34,10 @@ Panel {
   property string scheduleDay: "mon"
   property var scheduleDraft: ({})
   property int scheduleNonce: 0
+  property bool confirmOpen: false
+  property string confirmKind: ""
+  property string confirmId: ""
+  property string confirmLabel: ""
   readonly property var editPlan: {
     root.scheduleNonce
     return Model.dayPlan(root.scheduleDraft, root.scheduleDay)
@@ -175,6 +179,24 @@ Panel {
     root.scheduleNonce = root.scheduleNonce + 1
   }
 
+  function askForget(device) {
+    root.armDismiss()
+    root.confirmKind = "forget"
+    root.confirmId = device.id
+    root.confirmLabel = Model.deviceLabel(device)
+    root.confirmOpen = true
+    Qt.callLater(function() { if (confirmFocus) confirmFocus.forceActiveFocus() })
+  }
+
+  function askLeave() {
+    root.armDismiss()
+    root.confirmKind = "leave"
+    root.confirmId = ""
+    root.confirmLabel = ""
+    root.confirmOpen = true
+    Qt.callLater(function() { if (confirmFocus) confirmFocus.forceActiveFocus() })
+  }
+
   function saveSchedule() {
     var n = Model.normalizeSchedule(root.scheduleDraft)
     if (!n.ok) {
@@ -200,7 +222,7 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: root.scheduleScreen || root.pairingJoin || root.editorFocused
+      blocked: root.scheduleScreen || root.pairingJoin || root.editorFocused || root.confirmOpen
       onMoveRequested: function(dx, dy) {
         if (!root.cursorActive) { root.cursorActive = true; return }
         if (dy !== 0 && kids.length) {
@@ -208,7 +230,10 @@ Panel {
         }
       }
       onActivateRequested: {}
-      onCloseRequested: root.close()
+      onCloseRequested: {
+        if (root.confirmOpen) { root.confirmOpen = false; return }
+        root.close()
+      }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onTextKey: function(t) {
         if (t === "p" || t === "P") {
@@ -352,6 +377,10 @@ Panel {
                   Button {
                     text: "Schedule"
                     onClicked: root.openSchedule(kid)
+                  }
+                  Button {
+                    text: "Remove"
+                    onClicked: root.askForget(kid)
                   }
                 }
                 Repeater {
@@ -560,6 +589,11 @@ Panel {
                   }
                 }
               }
+            }
+            Button {
+              visible: !!self.paired
+              text: "Leave household"
+              onClicked: root.askLeave()
             }
             Button {
               visible: !self.paired && !root.pairingGuest
@@ -990,6 +1024,36 @@ Panel {
             color: root.urgent
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
+          }
+        }
+      }
+
+      Item {
+        id: confirmFocus
+        anchors.fill: parent
+        visible: root.confirmOpen
+        focus: root.confirmOpen
+        Keys.onPressed: function(event) {
+          if (confirmBox.handleKey(event)) event.accepted = true
+        }
+
+        ConfirmDialog {
+          id: confirmBox
+          anchors.fill: parent
+          opened: root.confirmOpen
+          message: root.confirmKind === "leave"
+            ? "Leave this household? This system will be released."
+            : ("Remove " + (root.confirmLabel || "this system") + " from this household? They will be released.")
+          confirmText: root.confirmKind === "leave" ? "Leave" : "Remove"
+          cancelText: "Cancel"
+          foreground: root.foreground
+          fontFamily: root.fontFamily
+          onCanceled: root.confirmOpen = false
+          onConfirmed: {
+            if (root.confirmKind === "leave") hearth.leave()
+            else if (root.confirmId) hearth.forget(root.confirmId)
+            root.confirmOpen = false
+            root.screen = "home"
           }
         }
       }

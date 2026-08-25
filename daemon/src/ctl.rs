@@ -61,6 +61,12 @@ enum Commands {
     },
     /// Read one JSON RPC object from stdin (panel uses this so secrets stay off argv).
     Rpc,
+    /// Child: tell the parent, then drop local pairing, lock, and schedule.
+    Leave,
+    /// Parent: release a child system (they drop lock and pairing).
+    Forget {
+        id: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -249,6 +255,8 @@ async fn main() -> anyhow::Result<()> {
             MessageCmd::Send { id, text } => Rpc::MessageSend { id, body: text },
             MessageCmd::Read { id } => Rpc::MessageRead { id },
         },
+        Commands::Leave => Rpc::Leave,
+        Commands::Forget { id } => Rpc::Forget { id },
     };
 
     if pair_join_ticket && !cli.json {

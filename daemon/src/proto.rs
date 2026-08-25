@@ -754,6 +754,8 @@ pub enum Wire {
         #[serde(default)]
         hash: String,
     },
+    /// Either side: drop the household link. Identity is the mesh sender.
+    Forget,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -824,6 +826,10 @@ pub enum Rpc {
         body: String,
     },
     MessageRead {
+        id: String,
+    },
+    Leave,
+    Forget {
         id: String,
     },
 }
@@ -1164,6 +1170,7 @@ fn known_wire_kind(kind: &str) -> bool {
             | "message_ack"
             | "override"
             | "override_used"
+            | "forget"
     )
 }
 
@@ -1485,6 +1492,23 @@ mod tests {
     }
 
     #[test]
+    fn forget_wire_roundtrip() {
+        let frame = encode_frame(&Wire::Forget).unwrap();
+        let line = &frame[..frame.len() - 1];
+        match decode_frame(line).unwrap() {
+            Some(Wire::Forget) => {}
+            other => panic!("expected Forget, got {other:?}"),
+        }
+        let status: Rpc = serde_json::from_str(r#"{"method":"leave"}"#).unwrap();
+        assert!(matches!(status, Rpc::Leave));
+        let forget: Rpc = serde_json::from_str(r#"{"method":"forget","id":"child"}"#).unwrap();
+        match forget {
+            Rpc::Forget { id } => assert_eq!(id, "child"),
+            other => panic!("expected Forget, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn decode_unknown_tag_is_not_error() {
         let frame = br#"{"kind":"future_thing","x":1}"#;
         assert!(decode_frame(frame).unwrap().is_none());
@@ -1734,6 +1758,9 @@ mod tests {
             }
             other => panic!("expected PairJoin, got {other:?}"),
         }
+
+        let leave: Rpc = serde_json::from_str(r#"{"method":"leave"}"#).unwrap();
+        assert!(matches!(leave, Rpc::Leave));
 
         let msg: Rpc = serde_json::from_str(
             r#"{"method":"message_send","id":"child","body":"dinner in 10"}"#,

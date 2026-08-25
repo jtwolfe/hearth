@@ -10,7 +10,9 @@
 #   ./install.sh --child         # child system
 #   ./install.sh --role child
 #   ./install.sh --from-source   # cargo build + plugin files from this checkout
-#   ./install.sh --uninstall     # remove plugin, user unit, and bins (keeps household state)
+#   ./install.sh --uninstall     # remove plugin, user unit, bins
+#                                # child: also leaves the household and wipes associations
+#                                # parent: keeps ~/.local/share/hearth
 #
 # Public GitHub Releases: curl first, `gh` only as a fallback. The bar plugin
 # is copied from this checkout (Omarchy never runs install hooks).
@@ -37,7 +39,8 @@ Options:
   --prefix DIR       Install prefix (default: ~/.local)
   --skip-plugin      Do not install (or uninstall) the bar plugin
   --from-source      Build with cargo instead of downloading a release
-  --uninstall        Remove plugin, user unit, and bins (keeps household state)
+  --uninstall        Remove plugin, user unit, and bins
+                     Child households also leave the parent and wipe pairing.
   -h, --help         This help
 EOF
 }
@@ -290,14 +293,64 @@ uninstall_bins() {
   echo "→ removed $BIN_DIR/hearth and $BIN_DIR/hearthd"
 }
 
+DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/hearth"
+
+household_role() {
+  local f="$DATA_DIR/household.json"
+  [[ -f "$f" ]] || { echo ""; return; }
+  python3 - "$f" <<'PY'
+import json, sys
+try:
+    print(json.load(open(sys.argv[1])).get("role") or "")
+except Exception:
+    print("")
+PY
+}
+
+leave_child_household() {
+  local bin=""
+  if command -v hearth >/dev/null 2>&1; then
+    bin="$(command -v hearth)"
+  elif [[ -x "$BIN_DIR/hearth" ]]; then
+    bin="$BIN_DIR/hearth"
+  fi
+  [[ -n "$bin" ]] || return 0
+  echo "→ leaving household"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 8 "$bin" leave || true
+  else
+    "$bin" leave || true
+  fi
+}
+
+wipe_child_state() {
+  echo "→ removing child household associations"
+  rm -f "$DATA_DIR/household.json" "$DATA_DIR/household.json.bak-v1"
+}
+
 if [[ "$UNINSTALL" -eq 1 ]]; then
   echo "Hearth uninstall  prefix=$PREFIX"
+  stored_role="$(household_role)"
+  child_uninstall=0
+  if [[ "$ROLE" == "child" || "$stored_role" == "child" ]]; then
+    child_uninstall=1
+  fi
+  if [[ "$child_uninstall" -eq 1 ]]; then
+    leave_child_household
+  fi
   uninstall_plugin
   uninstall_unit
+  if [[ "$child_uninstall" -eq 1 ]]; then
+    wipe_child_state
+  fi
   uninstall_bins
   echo
   echo "done."
-  echo "pairing and policy left at ${XDG_DATA_HOME:-$HOME/.local/share}/hearth"
+  if [[ "$child_uninstall" -eq 1 ]]; then
+    echo "child pairing cleared (endpoint.key kept for a later join)"
+  else
+    echo "pairing and policy left at $DATA_DIR"
+  fi
   echo "plugin backups (if any): ${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/.${PLUGIN_ID}.bak.*"
   exit 0
 fi
