@@ -1,6 +1,6 @@
 [package]
 name = "hearth"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "Household mesh for Omarchy — screen time, updates, and presence over Iroh"
 license = "MIT"
@@ -32,3 +32,4 @@ directories = "5"
 socket2 = "0.6"
 sha2 = "0.11.0"
 subtle = "2.6.1"
+bip39 = "2"

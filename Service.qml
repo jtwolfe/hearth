@@ -82,6 +82,9 @@ QtObject {
 
   function pairCreate() { run(["pair", "create"]) }
   function pairJoin(code) { run(["pair", "join", code]) }
+  function pairJoinWords(words, code) {
+    run(["pair", "join", "--words", String(words), "--code", String(code)])
+  }
   function pairConfirm() { run(["pair", "confirm"]) }
   function pairCancel() { run(["pair", "cancel"]) }
   function grant(id, minutes, askId) {

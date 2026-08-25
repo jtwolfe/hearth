@@ -62,7 +62,15 @@ enum Commands {
 enum PairCmd {
     Create,
     Join {
-        code: String,
+        /// Ticket (`hearth1:…`) or 6-character LAN code. Omit when using --words.
+        #[arg(default_value = "")]
+        input: String,
+        /// 24-word BIP39 encoding of the parent endpoint (use with --code).
+        #[arg(long)]
+        words: Option<String>,
+        /// Session code when joining with --words.
+        #[arg(long)]
+        code: Option<String>,
     },
     Confirm {
         #[arg(long)]
@@ -126,12 +134,19 @@ enum MessageCmd {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse_from(argv_for_clap());
-    let pair_join_ticket = matches!(
-        &cli.command,
+    let pair_join_ticket = match &cli.command {
         Commands::Pair {
-            action: PairCmd::Join { code }
-        } if pairing::parse_join(code).ok().is_some_and(|j| matches!(j, pairing::JoinInput::Ticket { .. }))
-    );
+            action: PairCmd::Join {
+                input,
+                words,
+                code,
+            },
+        } => join_blob(input, words.as_deref(), code.as_deref())
+            .ok()
+            .and_then(|b| pairing::parse_join(&b).ok())
+            .is_some_and(|j| matches!(j, pairing::JoinInput::Ticket { .. })),
+        _ => false,
+    };
     let pair_create = matches!(
         &cli.command,
         Commands::Pair {
@@ -155,7 +170,13 @@ async fn main() -> anyhow::Result<()> {
         Commands::Status => Rpc::Status,
         Commands::Pair { action } => match action {
             PairCmd::Create => Rpc::PairCreate,
-            PairCmd::Join { code } => Rpc::PairJoin { code },
+            PairCmd::Join {
+                input,
+                words,
+                code,
+            } => Rpc::PairJoin {
+                code: join_blob(&input, words.as_deref(), code.as_deref())?,
+            },
             PairCmd::Confirm { name } => Rpc::PairConfirm { name },
             PairCmd::Cancel => Rpc::PairCancel,
         },
@@ -238,6 +259,17 @@ async fn main() -> anyhow::Result<()> {
         } else if pair_create {
             if let Some(p) = &status.pairing {
                 println!("{}", p.code);
+                if !p.words.is_empty() {
+                    for (i, w) in p.words.iter().enumerate() {
+                        print!("{:>2}. {:<12}", i + 1, w);
+                        if i % 4 == 3 {
+                            println!();
+                        }
+                    }
+                    if p.words.len() % 4 != 0 {
+                        println!();
+                    }
+                }
                 println!("{}", p.ticket);
                 println!("{}", pairing::qr_string(&p.ticket));
             }
@@ -261,6 +293,33 @@ async fn main() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn join_blob(
+    input: &str,
+    words: Option<&str>,
+    code: Option<&str>,
+) -> anyhow::Result<String> {
+    if let Some(w) = words.map(str::trim).filter(|s| !s.is_empty()) {
+        let session = code
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                let t = input.trim();
+                if t.is_empty() {
+                    None
+                } else {
+                    Some(t)
+                }
+            })
+            .ok_or_else(|| anyhow::anyhow!("need --code with --words"))?;
+        return pairing::ticket_from_words(w, session);
+    }
+    let input = input.trim();
+    if input.is_empty() {
+        anyhow::bail!("need a ticket, a 6-character code, or --words plus --code");
+    }
+    Ok(input.to_string())
 }
 
 fn parse_schedule_json(raw: &str) -> anyhow::Result<Schedule> {

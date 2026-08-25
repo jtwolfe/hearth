@@ -79,7 +79,7 @@ systemctl --user status hearthd.service
 hearth status
 ```
 
-The house mark should appear on the right of the top bar (next to the tray). Click it. Parent: **Pair a system**. Child: **Join with a code**.
+The house mark should appear on the right of the top bar (next to the tray). Click it. Parent: **Pair a system**. Child: **Join household**.
 
 ### From source (only if you want to)
 
@@ -89,15 +89,17 @@ The house mark should appear on the right of the top bar (next to the tray). Cli
 
 Needs a recent Rust toolchain. Prefer the release binaries; that is the supported path. `--from-source` still installs the plugin from this checkout.
 
-## Pairing (ticket first)
+## Pairing (words + session code)
 
 You do **not** open firewall ports. Iroh hole-punches and falls back to a relay.
 
-1. Parent opens Hearth → **Pair a system**, or `hearth pair create`. The panel shows a QR and a **Copy ticket** button (`hearth1:…`).
-2. Child: **Join household**, scan the QR or paste the ticket. That is the path that works on the same Wi-Fi and at school.
+1. Parent opens Hearth → **Pair a system**. The panel shows a **24-word grid** (the parent’s Iroh id) and a short **session code**. Read those across the desk — no shared clipboard.
+2. Child: **Join household**, type the words and the session code.
 3. Both sides confirm (**Trust this system**). Device ids stay in `~/.local/share/hearth/`.
 
-The six-character LAN code is a leftover shortcut over UDP multicast. Stock Omarchy UFW denies incoming, so that code usually fails. Ignore it; `install.sh` does not touch UFW.
+**More details** on either side still has the QR and `hearth1:…` ticket if you can copy-paste. CLI `hearth pair create` / `hearth pair join --words '…' --code XXX-XXX` matches the bar.
+
+The six-character code **by itself** is only a LAN multicast shortcut. Stock Omarchy UFW denies incoming, so that code alone usually fails. `install.sh` does not touch UFW.
 
 After that, reconnect is endpoint-id → hole punch. School NATs often need a relay for the first packets; traffic upgrades to direct when it can.
 
@@ -176,7 +178,7 @@ tar -C "$stage" -czf hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz hearth hearth
 gh release create v${ver} ./hearth-${ver}-x86_64-unknown-linux-gnu.tar.gz
 ```
 
-Pin a release with `./install.sh --version v0.2.0`.
+Pin a release with `./install.sh --version v0.2.1`.
 
 Upgrade: `git pull && ./install.sh` (restarts the user unit, recopies QML). Schema 2 daemons keep a one-time `household.json.bak-v1` before the first schema-2 save; a rolled-back v1 daemon does not understand schema 2, so keep that backup if you might downgrade.
 

@@ -137,6 +137,7 @@ impl Household {
             guest_name: join.parent_name.clone(),
             expires_at: crate::pairing::expires_at_rfc3339(),
             qr: Vec::new(),
+            words: Vec::new(),
         });
     }
 
@@ -718,10 +719,15 @@ pub fn load(path: &Path) -> anyhow::Result<Household> {
 }
 
 pub fn save(path: &Path, household: &Household) -> anyhow::Result<()> {
-    let bytes = if household.pairing.as_ref().is_some_and(|p| !p.qr.is_empty()) {
+    let bytes = if household
+        .pairing
+        .as_ref()
+        .is_some_and(|p| !p.qr.is_empty() || !p.words.is_empty())
+    {
         let mut household = household.clone();
         if let Some(p) = household.pairing.as_mut() {
             p.qr.clear();
+            p.words.clear();
         }
         serde_json::to_vec_pretty(&household)?
     } else {
