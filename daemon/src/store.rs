@@ -101,6 +101,7 @@ impl Household {
             devices,
             pairing,
             asks: self.asks.clone(),
+            pending_leave: self.pending_leave(),
             mesh_ready,
             error: self.last_update_error(),
             unread: self.unread_count(),
@@ -304,17 +305,28 @@ impl Household {
         })
     }
 
+    fn pending_leave(&self) -> bool {
+        matches!(self.role, Role::Child)
+            && self
+                .outbox
+                .values()
+                .any(|ob| ob.asks.iter().any(|a| a.leave))
+    }
+
+    fn parent_id(&self) -> anyhow::Result<String> {
+        self.peers
+            .values()
+            .find(|d| matches!(d.role, Role::Parent))
+            .map(|d| d.id.clone())
+            .ok_or_else(|| anyhow::anyhow!("not paired with a parent"))
+    }
+
     /// Child: one pending ask in outbox.asks (latest only). Second Ask replaces the first.
     pub fn queue_child_ask(&mut self, minutes: u32) -> anyhow::Result<(String, TimeAsk)> {
         if !matches!(self.role, Role::Child) {
             anyhow::bail!("only a child can ask for more time");
         }
-        let parent_id = self
-            .peers
-            .values()
-            .find(|d| matches!(d.role, Role::Parent))
-            .map(|d| d.id.clone())
-            .ok_or_else(|| anyhow::anyhow!("not paired with a parent"))?;
+        let parent_id = self.parent_id()?;
         let mut ask = TimeAsk::new(
             new_ask_id(),
             self.self_device.id.clone(),
@@ -331,6 +343,27 @@ impl Household {
         Ok((parent_id, ask))
     }
 
+    /// Child: request to leave. Parent must Allow. Does not drop pairing.
+    pub fn queue_leave_ask(&mut self) -> anyhow::Result<(String, TimeAsk)> {
+        if !matches!(self.role, Role::Child) {
+            anyhow::bail!("only a child can ask to leave");
+        }
+        if !self.self_device.paired {
+            anyhow::bail!("not in a household");
+        }
+        let parent_id = self.parent_id()?;
+        let ask = TimeAsk::leave(
+            new_ask_id(),
+            self.self_device.id.clone(),
+            self.self_device.name.clone(),
+        );
+        self.outbox
+            .entry(parent_id.clone())
+            .or_default()
+            .replace_ask(ask.clone());
+        Ok((parent_id, ask))
+    }
+
     /// Parent inbound Ask: one pending per child. Returns true when `ask_id` is new (notify).
     /// Same id already pending is a no-op (keeps `granted_extra`). Ack'd/Denied ids stay
     /// closed until the 30m TTL so a flushed Ask cannot resurrect the card.
@@ -340,6 +373,7 @@ impl Household {
         ask_id: String,
         minutes: u32,
         from_name: String,
+        leave: bool,
     ) -> bool {
         if ask_id_expired(&ask_id, chrono::Utc::now()) {
             return false;
@@ -358,7 +392,11 @@ impl Household {
         if let Some(ob) = self.outbox.get_mut(from) {
             ob.denied_ask_id = None;
         }
-        let mut ask = TimeAsk::new(ask_id, from.to_string(), from_name, minutes);
+        let mut ask = if leave {
+            TimeAsk::leave(ask_id, from.to_string(), from_name)
+        } else {
+            TimeAsk::new(ask_id, from.to_string(), from_name, minutes)
+        };
         if let Some(peer) = self.peers.get(from) {
             if !peer.date_key.is_empty() {
                 ask.date_key = Some(peer.date_key.clone());
@@ -1005,6 +1043,7 @@ mod tests {
             minutes: 30,
             granted_extra: None,
             date_key: None,
+            leave: false,
         });
         let wire = h.grant_to_peer("child", 30, None).unwrap();
         match wire {
@@ -1040,7 +1079,8 @@ mod tests {
                 minutes: 30,
                 granted_extra: None,
                 date_key: None,
-            });
+            leave: false,
+        });
         let (ack, applied) = h.apply_inbound_grant("parent", None, 30, "2026-08-24|07:00");
         assert!(ack.is_none());
         assert!(applied);
@@ -1078,7 +1118,8 @@ mod tests {
                 minutes: 30,
                 granted_extra: None,
                 date_key: None,
-            });
+            leave: false,
+        });
         let (ack, applied) =
             h.apply_inbound_grant("parent", Some("ask-old".into()), 30, "2026-08-23|07:00");
         assert_eq!(ack.as_deref(), Some("ask-old"));
@@ -1146,6 +1187,7 @@ mod tests {
             minutes: 30,
             granted_extra: None,
             date_key: None,
+            leave: false,
         });
         h.asks.push(TimeAsk {
             id: format!("ask-{}-0002", chrono::Utc::now().timestamp_millis()),
@@ -1154,6 +1196,7 @@ mod tests {
             minutes: 15,
             granted_extra: None,
             date_key: None,
+            leave: false,
         });
         assert!(h.expire_asks(chrono::Utc::now()));
         assert_eq!(h.asks.len(), 1);
@@ -1170,6 +1213,7 @@ mod tests {
             minutes: 30,
             granted_extra: None,
             date_key: None,
+            leave: false,
         });
         let (peer, wire) = h.deny_ask("ask-1").unwrap();
         assert_eq!(peer, "child");
@@ -1205,10 +1249,10 @@ mod tests {
     fn ingest_same_ask_id_keeps_granted_extra_and_echo_still_dismisses() {
         let mut h = parent_with_child();
         let id = fresh_ask_id("0001");
-        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into(), false));
         h.grant_to_peer("child", 30, Some(id.clone())).unwrap();
         assert_eq!(h.asks[0].granted_extra, Some(30));
-        assert!(!h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert!(!h.ingest_ask("child", id.clone(), 30, "ada".into(), false));
         assert_eq!(h.asks.len(), 1);
         assert_eq!(h.asks[0].granted_extra, Some(30));
         assert_eq!(h.asks[0].date_key.as_deref(), Some("2026-08-24|07:00"));
@@ -1225,7 +1269,7 @@ mod tests {
         h.outbox.insert("child".into(), ob);
         assert!(h.asks.is_empty(), "echo must still dismiss after replay");
         assert!(h.outbox.get("child").unwrap().ask_is_closed(&id));
-        assert!(!h.ingest_ask("child", id, 30, "ada".into()));
+        assert!(!h.ingest_ask("child", id, 30, "ada".into(), false));
         assert!(h.asks.is_empty());
     }
 
@@ -1233,7 +1277,7 @@ mod tests {
     fn date_rollover_without_outbox_does_not_resurrect_ask() {
         let mut h = parent_with_child();
         let id = fresh_ask_id("0001");
-        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into(), false));
         assert!(
             !h.outbox.contains_key("child"),
             "ingest_ask must not create an outbox"
@@ -1244,7 +1288,7 @@ mod tests {
         h.apply_child_telemetry("child", &telem);
         assert!(h.asks.is_empty());
         assert!(h.outbox.get("child").unwrap().ask_is_closed(&id));
-        assert!(!h.ingest_ask("child", id, 30, "ada".into()));
+        assert!(!h.ingest_ask("child", id, 30, "ada".into(), false));
         assert!(h.asks.is_empty());
     }
 
@@ -1252,11 +1296,11 @@ mod tests {
     fn ingest_after_grant_ack_does_not_resurrect() {
         let mut h = parent_with_child();
         let id = fresh_ask_id("0001");
-        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into(), false));
         h.grant_to_peer("child", 30, Some(id.clone())).unwrap();
         h.apply_grant_ack("child", &id);
         assert!(h.asks.is_empty());
-        assert!(!h.ingest_ask("child", id, 30, "ada".into()));
+        assert!(!h.ingest_ask("child", id, 30, "ada".into(), false));
         assert!(h.asks.is_empty());
     }
 
@@ -1265,16 +1309,16 @@ mod tests {
         let mut h = parent_with_child();
         let id = fresh_ask_id("0001");
         let id2 = fresh_ask_id("0002");
-        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert!(h.ingest_ask("child", id.clone(), 30, "ada".into(), false));
         h.deny_ask(&id).unwrap();
         assert!(h.asks.is_empty());
-        assert!(!h.ingest_ask("child", id.clone(), 30, "ada".into()));
+        assert!(!h.ingest_ask("child", id.clone(), 30, "ada".into(), false));
         assert!(h.asks.is_empty());
         assert_eq!(
             h.outbox.get("child").unwrap().denied_ask_id.as_deref(),
             Some(id.as_str())
         );
-        assert!(h.ingest_ask("child", id2.clone(), 15, "ada".into()));
+        assert!(h.ingest_ask("child", id2.clone(), 15, "ada".into(), false));
         assert_eq!(h.asks[0].id, id2);
         assert!(h.outbox.get("child").unwrap().denied_ask_id.is_none());
     }
@@ -1283,14 +1327,14 @@ mod tests {
     fn deny_outbox_survives_reconnect_and_child_still_applies() {
         let mut parent = parent_with_child();
         let id = fresh_ask_id("0001");
-        parent.ingest_ask("child", id.clone(), 30, "ada".into());
+        parent.ingest_ask("child", id.clone(), 30, "ada".into(), false);
         parent.deny_ask(&id).unwrap();
         let frames = parent.outbox.get("child").unwrap().frames();
         assert!(frames
             .iter()
             .any(|w| matches!(w, Wire::Deny { ask_id } if *ask_id == id)));
         assert!(
-            !parent.ingest_ask("child", id.clone(), 30, "ada".into()),
+            !parent.ingest_ask("child", id.clone(), 30, "ada".into(), false),
             "flushed Ask after Deny must not recreate the card"
         );
         assert!(parent.asks.is_empty());
@@ -1308,7 +1352,8 @@ mod tests {
                 minutes: 30,
                 granted_extra: None,
                 date_key: None,
-            });
+            leave: false,
+        });
         assert!(child.apply_inbound_deny("parent", &id));
         assert!(child.outbox.get("parent").unwrap().asks.is_empty());
     }
@@ -1327,7 +1372,8 @@ mod tests {
                 minutes: 30,
                 granted_extra: None,
                 date_key: None,
-            });
+            leave: false,
+        });
         assert!(h.apply_inbound_deny("parent", "ask-1"));
         assert!(h.outbox.get("parent").unwrap().asks.is_empty());
         assert!(!h.apply_inbound_deny("parent", "ask-1"));
@@ -1870,5 +1916,26 @@ mod tests {
         assert!(!h.self_device.parent_lock);
         assert!(!h.self_device.locked);
         assert!(h.self_device.lock_reason.is_none());
+    }
+
+    #[test]
+    fn child_leave_asks_parent_and_stays_paired() {
+        let mut h = child_with_parent();
+        h.self_device.paired = true;
+        let (parent_id, ask) = h.queue_leave_ask().unwrap();
+        assert_eq!(parent_id, "parent");
+        assert!(ask.leave);
+        assert!(h.self_device.paired);
+        assert!(h.pending_leave());
+        assert_eq!(h.peers.len(), 1);
+        let st = h.status(true);
+        assert!(st.pending_leave);
+        assert!(st.self_device.paired);
+
+        let mut p = parent_with_child();
+        assert!(p.ingest_ask("child", ask.id.clone(), 0, "c".into(), true));
+        assert!(p.asks[0].leave);
+        p.forget_peer("child").unwrap();
+        assert!(p.asks.is_empty());
     }
 }

@@ -315,7 +315,7 @@ leave_child_household() {
     bin="$BIN_DIR/hearth"
   fi
   [[ -n "$bin" ]] || return 0
-  echo "→ leaving household"
+  echo "→ asking parent to allow leave"
   if command -v timeout >/dev/null 2>&1; then
     timeout 8 "$bin" leave || true
   else
@@ -347,7 +347,7 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   echo
   echo "done."
   if [[ "$child_uninstall" -eq 1 ]]; then
-    echo "child pairing cleared (endpoint.key kept for a later join)"
+    echo "local child pairing cleared; parent must Allow leave (or Remove) if they still list this system"
   else
     echo "pairing and policy left at $DATA_DIR"
   fi
