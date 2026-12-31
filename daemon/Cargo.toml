@@ -6,7 +6,7 @@ description = "Household mesh for Omarchy — screen time, updates, and presence
 license = "MIT"
 authors = ["Jim Wolfe"]
 repository = "https://github.com/jtwolfe/hearth"
-rust-version = "1.85"
+rust-version = "1.91"
 
 [[bin]]
 name = "hearthd"

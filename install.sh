@@ -1,25 +1,7 @@
 #!/usr/bin/env bash
-# Hearth installer — companion to the Omarchy plugin.
-#
-# Omarchy's plugin manager never runs hooks. This script is the one command
-# that installs prebuilt `hearth`/`hearthd` from GitHub Releases, the user
-# systemd unit, and (if `omarchy` is on PATH) the bar plugin itself.
-#
-# Usage:
-#   ./install.sh                 # parent system (default)
-#   ./install.sh --child         # child system
-#   ./install.sh --role child
-#   ./install.sh --from-source   # cargo build + plugin files from this checkout
-#   ./install.sh --uninstall     # remove plugin, user unit, bins
-#                                # child: also leaves the household and wipes associations
-#                                # parent: keeps ~/.local/share/hearth
-#
-# Public GitHub Releases: curl first, `gh` only as a fallback. The bar plugin
-# is copied from this checkout (Omarchy never runs install hooks).
+# Retired Hearth source installer. Omarchy does not run plugin install hooks.
 set -euo pipefail
 
-REPO="${HEARTH_REPO:-jtwolfe/hearth}"
-VERSION="${HEARTH_VERSION:-latest}"
 PREFIX="${HEARTH_PREFIX:-$HOME/.local}"
 BIN_DIR="$PREFIX/bin"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
@@ -35,27 +17,24 @@ Hearth installer for Omarchy
 Options:
   --child            Set HEARTH_ROLE=child on the daemon
   --role parent|child
-  --version vX.Y.Z   Pin a release (default: latest)
   --prefix DIR       Install prefix (default: ~/.local)
   --skip-plugin      Do not install (or uninstall) the bar plugin
-  --from-source      Build with cargo instead of downloading a release
+  --from-source      Build with Cargo (default, retained for compatibility)
   --uninstall        Remove plugin, user unit, and bins
-                     Child households also leave the parent and wipe pairing.
+                     Child uninstall requests release and clears local pairing.
   -h, --help         This help
 EOF
 }
 
 SKIP_PLUGIN=0
-FROM_SOURCE=0
 UNINSTALL=0
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --child) ROLE="child"; shift ;;
     --role) ROLE="${2:?}"; shift 2 ;;
-    --version) VERSION="$2"; shift 2 ;;
     --prefix) PREFIX="$2"; BIN_DIR="$PREFIX/bin"; shift 2 ;;
     --skip-plugin) SKIP_PLUGIN=1; shift ;;
-    --from-source) FROM_SOURCE=1; shift ;;
+    --from-source) shift ;;
     --uninstall) UNINSTALL=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "unknown arg: $1" >&2; usage; exit 2 ;;
@@ -74,20 +53,13 @@ need() {
   }
 }
 
-arch_triple() {
-  local m
-  m="$(uname -m)"
-  case "$m" in
-    x86_64|amd64) echo "x86_64-unknown-linux-gnu" ;;
-    aarch64|arm64) echo "aarch64-unknown-linux-gnu" ;;
-    *)
-      echo "unsupported architecture: $m" >&2
-      exit 1
-      ;;
-  esac
-}
-
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+PLUGIN_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
+if [[ "$SKIP_PLUGIN" -eq 0 && ( "$HERE" == "$PLUGIN_DIR" || "$HERE" == "$PLUGIN_DIR/"* || -e "$PLUGIN_DIR/.git" ) ]]; then
+  echo "Refusing to replace or remove a source checkout. Use --skip-plugin." >&2
+  exit 1
+fi
 
 PLUGIN_FILES=(
   manifest.json
@@ -99,71 +71,10 @@ PLUGIN_FILES=(
   LockOverlay.qml
 )
 
-release_asset_url() {
-  local triple="$1"
-  python3 - "$REPO" "$VERSION" "$triple" <<'PY'
-import json, sys, urllib.request
-repo, version, triple = sys.argv[1], sys.argv[2], sys.argv[3]
-if version == "latest":
-    api = f"https://api.github.com/repos/{repo}/releases/latest"
-else:
-    tag = version if version.startswith("v") else f"v{version}"
-    api = f"https://api.github.com/repos/{repo}/releases/tags/{tag}"
-req = urllib.request.Request(
-    api,
-    headers={
-        "Accept": "application/vnd.github+json",
-        "User-Agent": "hearth-install",
-    },
-)
-with urllib.request.urlopen(req, timeout=30) as resp:
-    data = json.load(resp)
-suffix = f"-{triple}.tar.gz"
-for asset in data.get("assets") or []:
-    name = asset.get("name") or ""
-    url = asset.get("browser_download_url") or ""
-    if name.startswith("hearth-") and name.endswith(suffix) and url:
-        print(url)
-        sys.exit(0)
-sys.exit(1)
-PY
-}
-
-install_bins_from_release() {
-  local triple asset tmp url
-  triple="$(arch_triple)"
-  tmp="$(mktemp -d)"
-  trap 'rm -rf "$tmp"' RETURN
-
-  echo "→ downloading $REPO $VERSION ($triple)"
-  if url="$(release_asset_url "$triple" 2>/dev/null)" && [[ -n "$url" ]]; then
-    need curl
-    curl -fsSL -o "$tmp/hearth.tar.gz" "$url"
-    asset="$tmp/hearth.tar.gz"
-  else
-    echo "note: GitHub API download failed, trying gh"
-    need gh
-    if [[ "$VERSION" == "latest" ]]; then
-      gh release download --repo "$REPO" --pattern "hearth-*-${triple}.tar.gz" --dir "$tmp"
-    else
-      gh release download "$VERSION" --repo "$REPO" --pattern "hearth-*-${triple}.tar.gz" --dir "$tmp"
-    fi
-    asset="$(find "$tmp" -name 'hearth-*.tar.gz' | head -n1)"
-  fi
-  if [[ -z "${asset:-}" || ! -f "$asset" ]]; then
-    echo "no release tarball for $triple. Tag a release or pass --from-source." >&2
-    exit 1
-  fi
-  tar -xzf "$asset" -C "$tmp"
-  mkdir -p "$BIN_DIR"
-  install -m 0755 "$tmp/hearth" "$tmp/hearthd" "$BIN_DIR/"
-  echo "→ installed $BIN_DIR/hearth and $BIN_DIR/hearthd"
-}
-
 install_bins_from_source() {
   need cargo
   echo "→ cargo build --release (daemon/)"
-  cargo build --release --manifest-path "$HERE/daemon/Cargo.toml" --bins
+  cargo build --release --locked --target-dir "$HERE/daemon/target" --manifest-path "$HERE/daemon/Cargo.toml" --bins
   mkdir -p "$BIN_DIR"
   install -m 0755 "$HERE/daemon/target/release/hearth" "$HERE/daemon/target/release/hearthd" "$BIN_DIR/"
   echo "→ installed $BIN_DIR/hearth and $BIN_DIR/hearthd"
@@ -216,7 +127,7 @@ install_plugin() {
     return
   fi
 
-  local dest="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
+  local dest="$PLUGIN_DIR"
   echo "→ installing plugin $PLUGIN_ID into $dest"
   # Stage then replace the plugin dir so the shell sees one change, not one
   # reload per file (that flicker made the bar look like it crashed).
@@ -232,11 +143,7 @@ install_plugin() {
     fi
     install -m 0644 "$HERE/$f" "$stage/"
   done
-  for extra in LICENSE preview.png; do
-    if [[ -f "$HERE/$extra" ]]; then
-      install -m 0644 "$HERE/$extra" "$stage/"
-    fi
-  done
+  install -m 0644 "$HERE/LICENSE" "$stage/"
   mkdir -p "$(dirname "$dest")"
   rm -rf "$dest"
   mv "$stage" "$dest"
@@ -264,7 +171,7 @@ uninstall_plugin() {
   if [[ "$SKIP_PLUGIN" -eq 1 ]]; then
     return
   fi
-  local dest="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/$PLUGIN_ID"
+  local dest="$PLUGIN_DIR"
   if command -v omarchy >/dev/null 2>&1; then
     echo "→ removing plugin $PLUGIN_ID"
     omarchy plugin remove "$PLUGIN_ID" --yes || true
@@ -355,12 +262,8 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
   exit 0
 fi
 
-echo "Hearth $VERSION  role=$ROLE  prefix=$PREFIX"
-if [[ "$FROM_SOURCE" -eq 1 ]]; then
-  install_bins_from_source
-else
-  install_bins_from_release
-fi
+echo "Hearth source install  role=$ROLE  prefix=$PREFIX"
+install_bins_from_source
 install_unit
 install_plugin
 

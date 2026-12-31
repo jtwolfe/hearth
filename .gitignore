@@ -9,3 +9,9 @@ target/
 .vscode/
 *.log
 dist/
+
+# Local household state and release artifacts
+endpoint.key*
+household.json*
+hearthd.sock
+hearth-*.tar.gz*
